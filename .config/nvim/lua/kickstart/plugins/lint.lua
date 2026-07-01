@@ -8,6 +8,10 @@ return {
       lint.linters_by_ft = {
         markdown = { 'markdownlint-cli2' },
         python = { 'flake8', 'ruff', 'mypy' },
+        -- frontend
+        javascript = { 'eslint_d' },
+        typescript = { 'eslint_d' },
+        vue = { 'eslint_d' },
       }
 
       -- To allow other plugins to add linters to require('lint').linters_by_ft,

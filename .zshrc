@@ -77,7 +77,7 @@ ZSH_THEME="powerlevel10k/powerlevel10k"
 # Custom plugins may be added to $ZSH_CUSTOM/plugins/
 # Example format: plugins=(rails git textmate ruby lighthouse)
 # Add wisely, as too many plugins slow down shell startup.
-plugins=(git zsh-syntax-highlighting zsh-autosuggestions fzf-tab)
+plugins=(git kubectl zsh-syntax-highlighting zsh-autosuggestions fzf-tab kube-ps1)
 
 # manually add zsh-completion to improve startuptime
 fpath+=${ZSH_CUSTOM:-${ZSH:-~/.oh-my-zsh}/custom}/plugins/zsh-completions/src
@@ -163,6 +163,12 @@ zle -N zle-line-init
 echo -ne '\e[5 q' # Use beam shape cursor on startup.
 preexec() { echo -ne '\e[5 q' ;} # Use beam shape cursor for each new prompt.
 
+
+# Open open temp file with command output in nvim
+# somecommand | nt
+# nt somecommand
+nt() { local f=$(mktemp); if [ $# -gt 0 ]; then "$@" > "$f"; else cat > "$f"; fi; nvim "$f"; rm "$f"; }
+
 # Autosuggestion accept binding
 bindkey '^y' autosuggest-accept
 bindkey '^p' history-search-backward
@@ -198,12 +204,33 @@ ASYNCAPI_AC_ZSH_SETUP_PATH=/Users/olekopke/Library/Caches/@asyncapi/cli/autocomp
 alias n=nvim
 alias p=python
 alias p3=python3
-alias kc=kubectl
+alias kube=kubectl
 
 export PATH="/opt/homebrew/bin:$PATH"
 export PATH="$HOME/bin:$PATH"
 
+# Force nvm's current node to win over Homebrew
+export PATH="$NVM_BIN:$PATH"
+
 eval "$(fzf --zsh)"
+
+# export kube configs
+export KUBECONFIG=`ls -d1 ~/.kube/conf.d/*.yaml|tr '\n' ':'|sed 's/.$//'`
+
+# export krew (kubectl plugin manager)
+export PATH="${KREW_ROOT:-$HOME/.krew}/bin:$PATH"
+
+# fzf default options
+export FZF_DEFAULT_OPTS="--cycle"
+
+# Export librdkafka headers (installed via hombrew). Needed for multilogger project
+# Source - https://stackoverflow.com/a/72771461
+export C_INCLUDE_PATH=/opt/homebrew/Cellar/librdkafka/2.14.1/include
+export LIBRARY_PATH=/opt/homebrew/Cellar/librdkafka/2.14.1/lib
+
+# activate mise (version manager for different kinds of tools like python, node, etc...)
+eval "$(mise activate zsh)"
+
 
 #THIS MUST BE AT THE END OF THE FILE FOR SDKMAN TO WORK!!!
 export SDKMAN_DIR="$HOME/.sdkman"
@@ -211,3 +238,9 @@ export SDKMAN_DIR="$HOME/.sdkman"
 
 # To customize prompt, run `p10k configure` or edit ~/.p10k.zsh.
 [[ ! -f ~/.p10k.zsh ]] || source ~/.p10k.zsh
+
+. "$HOME/.local/bin/env"
+
+export NVM_DIR="$HOME/.nvm"
+[ -s "$NVM_DIR/nvm.sh" ] && \. "$NVM_DIR/nvm.sh"  # This loads nvm
+[ -s "$NVM_DIR/bash_completion" ] && \. "$NVM_DIR/bash_completion"  # This loads nvm bash_completion
