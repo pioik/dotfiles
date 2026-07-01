@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# git-worktree-clean — remove all worktrees for the current project
+#
+# Usage:
+#   git-worktree-clean          # interactive, asks for confirmation
+#   git-worktree-clean --force  # skip confirmation, force remove even with uncommitted changes
+
+set -euo pipefail
+
+force=false
+[[ "${1:-}" == "--force" ]] && force=true
+
+repo_root=$(git rev-parse --show-toplevel 2>/dev/null) || {
+    echo "Not inside a git repository."
+    exit 1
+}
+
+common_dir=$(git rev-parse --git-common-dir 2>/dev/null)
+main_worktree=$(dirname "$(cd "$repo_root" && cd "$common_dir" && pwd)")
+
+# Collect all worktrees except the main one
+worktrees=()
+while IFS= read -r line; do
+    wt_path="${line#worktree }"
+    [[ "$wt_path" == "$main_worktree" ]] && continue
+    worktrees+=("$wt_path")
+done < <(git worktree list --porcelain | grep '^worktree ')
+
+if [[ ${#worktrees[@]} -eq 0 ]]; then
+    echo "No worktrees to remove."
+    exit 0
+fi
+
+echo "Found ${#worktrees[@]} worktree(s):"
+for wt in "${worktrees[@]}"; do
+    echo "  $wt"
+done
+
+if [[ "$force" != true ]]; then
+    read -r -p "Remove all? [y/N] " confirm
+    [[ "$confirm" =~ ^[Yy]$ ]] || exit 0
+fi
+
+for wt in "${worktrees[@]}"; do
+    # Kill tmux session (sessionizer uses basename with dots→underscores)
+    session_name=$(basename "$wt" | tr . _)
+    if tmux has-session -t="$session_name" 2>/dev/null; then
+        echo "Killing tmux session: $session_name"
+        tmux kill-session -t "$session_name"
+    fi
+
+    echo "Removing $wt..."
+    git worktree remove --force "$wt" 2>/dev/null || {
+        echo "  Failed to remove, deleting directory and pruning..."
+        rm -rf "$wt"
+    }
+done
+
+git worktree prune
+echo "Done."

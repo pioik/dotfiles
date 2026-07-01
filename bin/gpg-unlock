@@ -1,0 +1,9 @@
+#!/bin/bash
+
+# Suppress output and capture result
+if echo "test" | gpg --clearsign > /dev/null 2>&1; then
+    echo "✓ GPG key unlocked and cached"
+else
+    echo "✗ Failed to unlock GPG key"
+    exit 1
+fi
