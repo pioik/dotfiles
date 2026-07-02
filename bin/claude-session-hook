@@ -36,6 +36,7 @@ project=""
 if [ -n "$cwd" ]; then project="$(basename "$cwd")"; fi
 now="$(date +%s)"
 pane="${TMUX_PANE:-}"
+name="${CLAUDE_SESSION_NAME:-}"
 
 prompt=""
 if [ "$event" = "UserPromptSubmit" ]; then
@@ -64,6 +65,7 @@ printf '%s' "$base" | "$JQ" \
   --arg cwd "$cwd" \
   --arg project "$project" \
   --arg pane "$pane" \
+  --arg name "$name" \
   --arg event "$event" \
   --arg prompt "$prompt" \
   --arg message "$message" \
@@ -72,6 +74,7 @@ printf '%s' "$base" | "$JQ" \
   .session_id = $sid
   | .state = $state
   | .updated_at = $now
+  | (if $name != "" then .name = $name else . end)
   | (if $cwd != "" then .cwd = $cwd | .project = $project else . end)
   | (if $pane != "" then .pane = $pane else . end)
   | (if $event == "UserPromptSubmit" then .prompt = $prompt else . end)
