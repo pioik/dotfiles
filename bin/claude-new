@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# claude-new: create or switch to named claude sessions in the architecture repo.
+# Sessions are tagged with the @claude_name tmux user option and carry
+# CLAUDE_SESSION_NAME in their tmux session environment.
+set -euo pipefail
+
+ARCHITECTURE_DIR="${ARCHITECTURE_DIR:-$HOME/Projects/architecture}"
+
+list_named() {
+  tmux list-sessions -F '#{?#{@claude_name},#{session_name},}' 2>/dev/null | sed '/^$/d'
+}
+
+has_session() {
+  tmux has-session -t "=$1" 2>/dev/null
+}
+
+switch_to() {
+  if [ -z "${TMUX:-}" ]; then
+    tmux attach-session -t "$1"
+  else
+    tmux switch-client -t "$1"
+  fi
+}
+
+hydrate() {
+  if [ -f "$ARCHITECTURE_DIR/.tmux-sessionizer" ]; then
+    tmux send-keys -t "$1" "source $ARCHITECTURE_DIR/.tmux-sessionizer" C-m
+  elif [ -f "$HOME/.tmux-sessionizer" ]; then
+    tmux send-keys -t "$1" "source $HOME/.tmux-sessionizer" C-m
+  fi
+}
+
+create_session() {
+  local name="$1"
+  tmux new-session -ds "$name" -c "$ARCHITECTURE_DIR" -e "CLAUDE_SESSION_NAME=$name"
+  tmux set-option -t "$name" @claude_name "$name"
+  tmux set-environment -t "$name" CLAUDE_SESSION_NAME "$name"
+  hydrate "$name"
+}
+
+main() {
+  local out rc=0
+  out="$(list_named | fzf --print-query \
+    --prompt 'claude-new> ' \
+    --header 'enter: switch/create  ctrl-x: kill session' \
+    --bind "ctrl-x:execute-silent(tmux kill-session -t {})+reload($0 --list)")" || rc=$?
+  [ "$rc" -le 1 ] || exit 0   # 130: aborted with esc/ctrl-c
+
+  local query sel name
+  query="$(sed -n 1p <<<"$out")"
+  sel="$(sed -n 2p <<<"$out")"
+  name="${sel:-$query}"
+  [ -n "$name" ] || exit 0
+  name="$(printf '%s' "$name" | tr '.:' '__')"
+
+  if ! has_session "$name"; then
+    create_session "$name"
+  fi
+  switch_to "$name"
+}
+
+case "${1:-}" in
+  --list) list_named ;;
+  *)      main ;;
+esac
