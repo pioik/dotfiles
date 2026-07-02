@@ -45,7 +45,7 @@ build_rows() {
   local f
   for f in "$STATE_DIR"/*.json; do
     [ -e "$f" ] || continue
-    local pane state project prompt updated
+    local pane state project name label prompt updated
     pane="$("$JQ" -r '.pane // ""' "$f")"
     if [ -z "$pane" ] || ! grep -qxF "$pane" <<<"$live"; then
       rm -f "$f"
@@ -53,6 +53,8 @@ build_rows() {
     fi
     state="$("$JQ" -r '.state // "idle"' "$f")"
     project="$("$JQ" -r '.project // "?"' "$f")"
+    name="$("$JQ" -r '.name // ""' "$f")"
+    label="${name:-$project}"
     prompt="$("$JQ" -r '.prompt // ""' "$f")"
     updated="$("$JQ" -r '.updated_at // 0' "$f")"
     prompt="${prompt//$'\t'/ }"; prompt="${prompt//$'\n'/ }"
@@ -62,20 +64,22 @@ build_rows() {
     local age; age="$(rel_age "$updated")"
     printf '%s\t%s\t%s\t%s\t%s● %-10s %-10s %-42s %s%s\n' \
       "$rank" "$updated" "$f" "$pane" \
-      "$color" "$project" "$state" "$snippet" "$age" "$RST"
+      "$color" "$label" "$state" "$snippet" "$age" "$RST"
   done | sort -t$'\t' -k1,1n -k2,2nr | cut -f3-
 }
 
 preview() {
   local f="$1"
   if [ ! -f "$f" ]; then echo "Session state file is gone."; return 0; fi
-  local project state cwd pane prompt updated
+  local project state cwd pane prompt updated name
   project="$("$JQ" -r '.project // "?"' "$f")"
+  name="$("$JQ" -r '.name // ""' "$f")"
   state="$("$JQ" -r '.state // "idle"' "$f")"
   cwd="$("$JQ" -r '.cwd // ""' "$f")"
   pane="$("$JQ" -r '.pane // ""' "$f")"
   prompt="$("$JQ" -r '.prompt // ""' "$f")"
   updated="$("$JQ" -r '.updated_at // 0' "$f")"
+  if [ -n "$name" ]; then printf 'Name:    %s\n' "$name"; fi
   printf 'Project: %s\nState:   %s\nCwd:     %s\nPane:    %s\nUpdated: %s\n\n%s\n' \
     "$project" "$state" "$cwd" "$pane" "$(rel_age "$updated")" "$prompt"
 }
