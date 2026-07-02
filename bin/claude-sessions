@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+# claude-sessions: triage picker for active Claude Code sessions.
+set -euo pipefail
+
+STATE_DIR="${CLAUDE_SESSIONS_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/claude-sessions}"
+JQ="${JQ:-/usr/bin/jq}"
+NOW="${CLAUDE_SESSIONS_NOW:-$(date +%s)}"
+
+RED=$'\e[31m'; YEL=$'\e[33m'; BLU=$'\e[34m'; GRY=$'\e[90m'; RST=$'\e[0m'
+
+state_rank() {
+  case "$1" in
+    needs-you) echo 0 ;;
+    your-turn) echo 1 ;;
+    working)   echo 2 ;;
+    idle)      echo 3 ;;
+    *)         echo 4 ;;
+  esac
+}
+
+state_color() {
+  case "$1" in
+    needs-you) printf '%s' "$RED" ;;
+    your-turn) printf '%s' "$YEL" ;;
+    working)   printf '%s' "$BLU" ;;
+    *)         printf '%s' "$GRY" ;;
+  esac
+}
+
+rel_age() {
+  local s=$(( NOW - $1 ))
+  (( s < 0 )) && s=0
+  if   (( s < 60 ));    then echo "${s}s ago"
+  elif (( s < 3600 ));  then echo "$(( s / 60 ))m ago"
+  elif (( s < 86400 )); then echo "$(( s / 3600 ))h ago"
+  else                       echo "$(( s / 86400 ))d ago"
+  fi
+}
+
+live_panes() { tmux list-panes -a -F '#{pane_id}' 2>/dev/null || true; }
+
+build_rows() {
+  [ -d "$STATE_DIR" ] || return 0
+  local live; live="$(live_panes)"
+  local f
+  for f in "$STATE_DIR"/*.json; do
+    [ -e "$f" ] || continue
+    local pane state project prompt updated
+    pane="$("$JQ" -r '.pane // ""' "$f")"
+    if [ -z "$pane" ] || ! grep -qxF "$pane" <<<"$live"; then
+      rm -f "$f"
+      continue
+    fi
+    state="$("$JQ" -r '.state // "idle"' "$f")"
+    project="$("$JQ" -r '.project // "?"' "$f")"
+    prompt="$("$JQ" -r '.prompt // ""' "$f")"
+    updated="$("$JQ" -r '.updated_at // 0' "$f")"
+    prompt="${prompt//$'\t'/ }"; prompt="${prompt//$'\n'/ }"
+    local snippet="${prompt:0:40}"
+    local rank; rank="$(state_rank "$state")"
+    local color; color="$(state_color "$state")"
+    local age; age="$(rel_age "$updated")"
+    printf '%s\t%s\t%s\t%s\t%s● %-10s %-10s %-42s %s%s\n' \
+      "$rank" "$updated" "$f" "$pane" \
+      "$color" "$project" "$state" "$snippet" "$age" "$RST"
+  done | sort -t$'\t' -k1,1n -k2,2nr | cut -f3-
+}
+
+preview() {
+  local f="$1"
+  if [ ! -f "$f" ]; then echo "Session state file is gone."; return 0; fi
+  local project state cwd pane prompt updated
+  project="$("$JQ" -r '.project // "?"' "$f")"
+  state="$("$JQ" -r '.state // "idle"' "$f")"
+  cwd="$("$JQ" -r '.cwd // ""' "$f")"
+  pane="$("$JQ" -r '.pane // ""' "$f")"
+  prompt="$("$JQ" -r '.prompt // ""' "$f")"
+  updated="$("$JQ" -r '.updated_at // 0' "$f")"
+  printf 'Project: %s\nState:   %s\nCwd:     %s\nPane:    %s\nUpdated: %s\n\n%s\n' \
+    "$project" "$state" "$cwd" "$pane" "$(rel_age "$updated")" "$prompt"
+}
+
+jump() {
+  local pane="$1"
+  local sess
+  sess="$(tmux display-message -p -t "$pane" '#{session_name}' 2>/dev/null || true)"
+  if [ -z "$sess" ]; then
+    echo "Pane $pane is gone." >&2
+    return 1
+  fi
+  tmux switch-client -t "$sess"
+  tmux select-window -t "$pane"
+  tmux select-pane   -t "$pane"
+}
+
+main() {
+  local sel
+  sel="$(build_rows | fzf --ansi --delimiter '\t' --with-nth=3 --nth=-1 \
+      --preview "$0 --preview {1}" --preview-window=right:50%:wrap \
+      --prompt 'claude> ' --header 'Claude sessions  (enter: jump)')" || exit 0
+  [ -n "$sel" ] || exit 0
+  local pane; pane="$(printf '%s' "$sel" | cut -f2)"
+  jump "$pane"
+}
+
+case "${1:-}" in
+  --rows)    build_rows ;;
+  --preview) preview "${2:-}" ;;
+  --jump)    jump "${2:-}" ;;
+  *)         main ;;
+esac
