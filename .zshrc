@@ -206,6 +206,10 @@ alias p=python
 alias p3=python3
 alias kube=kubectl
 
+# tanka completion (bash-style, needs bashcompinit)
+autoload -U +X bashcompinit && bashcompinit
+complete -o nospace -C /opt/homebrew/bin/tk tk
+
 export PATH="/opt/homebrew/bin:$PATH"
 export PATH="$HOME/bin:$PATH"
 
@@ -231,6 +235,8 @@ export LIBRARY_PATH=/opt/homebrew/Cellar/librdkafka/2.14.1/lib
 # activate mise (version manager for different kinds of tools like python, node, etc...)
 eval "$(mise activate zsh)"
 
+# disable telemetry for lavish (ai coding tool for interactive html output of plans)
+export LAVISH_AXI_TELEMETRY=0
 
 #THIS MUST BE AT THE END OF THE FILE FOR SDKMAN TO WORK!!!
 export SDKMAN_DIR="$HOME/.sdkman"

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# claude-sessions: triage picker for active Claude Code sessions.
+# claude-session-picker: triage picker for active Claude Code sessions.
 set -euo pipefail
 
 STATE_DIR="${CLAUDE_SESSIONS_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/claude-sessions}"
@@ -39,6 +39,16 @@ rel_age() {
 
 live_panes() { tmux list-panes -a -F '#{pane_id}' 2>/dev/null || true; }
 
+# clip $1 to $2 chars (ellipsis) or pad to exactly $2 chars
+clip_pad() {
+  local s="$1" w="$2"
+  if (( ${#s} > w )); then
+    printf '%s…' "${s:0:w-1}"
+  else
+    printf '%-*s' "$w" "$s"
+  fi
+}
+
 build_rows() {
   [ -d "$STATE_DIR" ] || return 0
   local live; live="$(live_panes)"
@@ -58,30 +68,25 @@ build_rows() {
     prompt="$("$JQ" -r '.prompt // ""' "$f")"
     updated="$("$JQ" -r '.updated_at // 0' "$f")"
     prompt="${prompt//$'\t'/ }"; prompt="${prompt//$'\n'/ }"
-    local snippet="${prompt:0:40}"
+    local snippet="${prompt:0:60}"
     local rank; rank="$(state_rank "$state")"
     local color; color="$(state_color "$state")"
     local age; age="$(rel_age "$updated")"
-    printf '%s\t%s\t%s\t%s\t%s● %-10s %-10s %-42s %s%s\n' \
+    printf '%s\t%s\t%s\t%s\t%s● %s %-10s %-62s %8s%s\n' \
       "$rank" "$updated" "$f" "$pane" \
-      "$color" "$label" "$state" "$snippet" "$age" "$RST"
+      "$color" "$(clip_pad "$label" 32)" "$state" "$snippet" "$age" "$RST"
   done | sort -t$'\t' -k1,1n -k2,2nr | cut -f3-
 }
 
-preview() {
-  local f="$1"
-  if [ ! -f "$f" ]; then echo "Session state file is gone."; return 0; fi
-  local project state cwd pane prompt updated name
-  project="$("$JQ" -r '.project // "?"' "$f")"
-  name="$("$JQ" -r '.name // ""' "$f")"
-  state="$("$JQ" -r '.state // "idle"' "$f")"
-  cwd="$("$JQ" -r '.cwd // ""' "$f")"
-  pane="$("$JQ" -r '.pane // ""' "$f")"
-  prompt="$("$JQ" -r '.prompt // ""' "$f")"
-  updated="$("$JQ" -r '.updated_at // 0' "$f")"
-  if [ -n "$name" ]; then printf 'Name:    %s\n' "$name"; fi
-  printf 'Project: %s\nState:   %s\nCwd:     %s\nPane:    %s\nUpdated: %s\n\n%s\n' \
-    "$project" "$state" "$cwd" "$pane" "$(rel_age "$updated")" "$prompt"
+# stream the selected session's pane content; fzf kills this loop when the
+# cursor moves to another row, and --preview-window=follow tracks the bottom
+watch_pane() {
+  local pane="$1"
+  [ -n "$pane" ] || { echo "No pane recorded for this session."; return 0; }
+  while :; do
+    tmux capture-pane -pe -t "$pane" 2>/dev/null || { echo "Pane $pane is gone."; return 0; }
+    sleep 1
+  done
 }
 
 jump() {
@@ -100,7 +105,7 @@ jump() {
 main() {
   local sel
   sel="$(build_rows | fzf --ansi --delimiter '\t' --with-nth=3 --nth=-1 \
-      --preview "$0 --preview {1}" --preview-window=right:50%:wrap \
+      --preview "$0 --watch {2}" --preview-window 'right,50%,follow' \
       --prompt 'claude> ' --header 'Claude sessions  (enter: jump)')" || exit 0
   [ -n "$sel" ] || exit 0
   local pane; pane="$(printf '%s' "$sel" | cut -f2)"
@@ -109,7 +114,7 @@ main() {
 
 case "${1:-}" in
   --rows)    build_rows ;;
-  --preview) preview "${2:-}" ;;
+  --watch)   watch_pane "${2:-}" ;;
   --jump)    jump "${2:-}" ;;
   *)         main ;;
 esac

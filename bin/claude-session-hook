@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# claude-session-hook: upserts per-session state for the claude-sessions picker.
+# claude-session-hook: upserts per-session state for the claude-session-picker.
 # Registered for SessionStart, UserPromptSubmit, Notification, Stop, SessionEnd,
 # PreToolUse, PostToolUse. The tool-use events flip needs-you back to working:
 # answering a permission prompt or AskUserQuestion fires no UserPromptSubmit,
@@ -32,8 +32,14 @@ esac
 
 mkdir -p "$STATE_DIR"
 cwd="$(printf '%s' "$input" | "$JQ" -r '.cwd // ""')"
+# CLAUDE_PROJECT_DIR is the dir the session was started in and stays stable
+# even when Claude cd's into a subdirectory mid-session; cwd is the fallback.
 project=""
-if [ -n "$cwd" ]; then project="$(basename "$cwd")"; fi
+if [ -n "${CLAUDE_PROJECT_DIR:-}" ]; then
+  project="$(basename "$CLAUDE_PROJECT_DIR")"
+elif [ -n "$cwd" ]; then
+  project="$(basename "$cwd")"
+fi
 now="$(date +%s)"
 pane="${TMUX_PANE:-}"
 name="${CLAUDE_SESSION_NAME:-}"
@@ -75,7 +81,8 @@ printf '%s' "$base" | "$JQ" \
   | .state = $state
   | .updated_at = $now
   | (if $name != "" then .name = $name else . end)
-  | (if $cwd != "" then .cwd = $cwd | .project = $project else . end)
+  | (if $cwd != "" then .cwd = $cwd else . end)
+  | (if $project != "" then .project = $project else . end)
   | (if $pane != "" then .pane = $pane else . end)
   | (if $event == "UserPromptSubmit" then .prompt = $prompt else . end)
   | (if $event == "Notification" then .message = $message else . end)
