@@ -1,0 +1,118 @@
+#!/usr/bin/env bash
+# tt-tickets: print the current active-sprint Jira tickets for a board as TSV.
+#   Columns: KEY<TAB>TYPE<TAB>STATUS<TAB>SUMMARY
+#
+# Part of the tt (time-track) family. Fetches once, caches for TT_CACHE_TTL
+# seconds, and serves the cache on repeat calls (and as a fallback when the
+# API is unreachable). Set TT_JIRA=0 for a Jira-less setup: the script then
+# prints nothing and exits 0, so the picker falls back to manual entry.
+#
+# Config (all overridable by env):
+#   JIRA_SITE           aedifion.atlassian.net
+#   JIRA_EMAIL          okoepke@aedifion.com
+#   JIRA_BOARD          CN                  (project key of the board)
+#   JIRA_TOKEN_SERVICE  jira-api-token      (Keychain service name)
+#   TT_JIRA             1                   (0 disables Jira entirely)
+#   TT_CACHE_TTL        600                 (cache lifetime in seconds)
+#
+# One-time token setup (creates the Keychain entry this reads):
+#   security add-generic-password -a "$USER" -s jira-api-token -w
+# then paste your Jira API token (from id.atlassian.com -> API tokens).
+set -euo pipefail
+
+JIRA_SITE="${JIRA_SITE:-aedifion.atlassian.net}"
+JIRA_EMAIL="${JIRA_EMAIL:-okoepke@aedifion.com}"
+JIRA_BOARD="${JIRA_BOARD:-CN}"
+JIRA_TOKEN_SERVICE="${JIRA_TOKEN_SERVICE:-jira-api-token}"
+TT_JIRA="${TT_JIRA:-1}"
+CACHE_TTL="${TT_CACHE_TTL:-600}"
+CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/tt"
+JQ="${JQ:-/usr/bin/jq}"
+
+refresh=0
+
+usage() {
+  cat >&2 <<EOF
+usage: tt-tickets [-r|--refresh] [--board KEY]
+  Prints active-sprint tickets as TSV: KEY<TAB>TYPE<TAB>STATUS<TAB>SUMMARY
+  -r, --refresh   force a refetch, ignoring the cache
+  --board KEY     override the board/project key (default: $JIRA_BOARD)
+EOF
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -r|--refresh) refresh=1 ;;
+    --board)      shift; JIRA_BOARD="${1:?--board needs a project key}" ;;
+    -h|--help)    usage; exit 0 ;;
+    *)            echo "tt-tickets: unknown argument: $1" >&2; usage; exit 2 ;;
+  esac
+  shift
+done
+
+# Jira-less setup: emit an empty list and let the picker handle manual entry.
+[ "$TT_JIRA" = "1" ] || exit 0
+
+CACHE_FILE="$CACHE_DIR/tickets-${JIRA_BOARD}.tsv"
+
+cache_fresh() {
+  [ -f "$CACHE_FILE" ] || return 1
+  local mtime now
+  mtime="$(stat -f %m "$CACHE_FILE" 2>/dev/null)" || return 1
+  now="$(date +%s)"
+  (( now - mtime < CACHE_TTL ))
+}
+
+die() { echo "tt-tickets: $*" >&2; exit 1; }
+
+# Serve a fresh cache without touching the network.
+if [ "$refresh" -eq 0 ] && cache_fresh; then
+  cat "$CACHE_FILE"
+  exit 0
+fi
+
+token="$(security find-generic-password -s "$JIRA_TOKEN_SERVICE" -w 2>/dev/null || true)"
+if [ -z "$token" ]; then
+  die "no Jira token in Keychain (service '$JIRA_TOKEN_SERVICE'). Set one with:
+    security add-generic-password -a \"\$USER\" -s $JIRA_TOKEN_SERVICE -w
+  then paste your token from https://id.atlassian.com/manage-profile/security/api-tokens"
+fi
+
+jql="project = ${JIRA_BOARD} AND sprint in openSprints() ORDER BY status, updated DESC"
+resp="$(curl -sS -G "https://${JIRA_SITE}/rest/api/3/search/jql" \
+  -w $'\n%{http_code}' \
+  -u "${JIRA_EMAIL}:${token}" \
+  -H 'Accept: application/json' \
+  --data-urlencode "jql=${jql}" \
+  --data-urlencode 'fields=summary,status,issuetype' \
+  --data-urlencode 'maxResults=100' 2>/dev/null || true)"
+
+code="${resp##*$'\n'}"
+body="${resp%$'\n'*}"
+
+serve_stale_or_die() {
+  if [ -f "$CACHE_FILE" ]; then
+    echo "tt-tickets: $1; serving stale cache" >&2
+    cat "$CACHE_FILE"
+    exit 0
+  fi
+  die "$1"
+}
+
+case "$code" in
+  200) : ;;
+  401|403) serve_stale_or_die "Jira auth failed (HTTP $code) — check email/token" ;;
+  "")      serve_stale_or_die "could not reach Jira" ;;
+  *)       serve_stale_or_die "Jira returned HTTP $code" ;;
+esac
+
+rows="$(printf '%s' "$body" | "$JQ" -r \
+  '.issues[]? | [.key, .fields.issuetype.name, .fields.status.name, .fields.summary] | @tsv')" \
+  || serve_stale_or_die "could not parse Jira response"
+
+mkdir -p "$CACHE_DIR"
+tmp="$(mktemp "$CACHE_DIR/.tickets-${JIRA_BOARD}.XXXXXX")"
+printf '%s\n' "$rows" > "$tmp"
+mv -f "$tmp" "$CACHE_FILE"
+
+cat "$CACHE_FILE"
