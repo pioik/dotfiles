@@ -244,6 +244,13 @@ find_dirs() {
 
         [[ -d "$path" ]] && find -L "$path" -mindepth 1 -maxdepth "${depth:-${TS_MAX_DEPTH:-1}}" -path '*/.git' -prune -o -type d -print
     done
+
+    # Literal directories: added to the picker as-is, without listing their
+    # subdirectories (unlike TS_SEARCH_PATHS). Use for dirs you want to open
+    # directly, e.g. ~/dotfiles, without polluting the picker with their contents.
+    for dir in "${TS_LITERAL_PATHS[@]}"; do
+        [[ -d "$dir" ]] && echo "${dir%/}"
+    done
 }
 
 handle_session_cmd() {
