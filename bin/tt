@@ -1,0 +1,347 @@
+#!/usr/bin/env bash
+# tt: fuzzy-pick a ticket (or your own task) and track time on it with
+# timewarrior. Part of the tt (time-track) family; sprint tickets come from
+# tt-tickets, so TT_JIRA=0 gives a Jira-less, task-only tracker.
+#
+# Data model (the tag IS the identity; see Step 3 worklog publishing):
+#   sprint / off-board ticket -> tag = the issue key (CN-604, PLAT-989)
+#   your own task             -> tag = the text you typed (e.g. "brainstorming")
+#   annotation                -> the note ("what I did"), captured on stop/switch
+# Only tags shaped like ABC-123 are publishable as Jira worklogs.
+#
+# Everything you track (typed, or picked via ^b browse) is remembered in
+#   $XDG_DATA_HOME/tt/custom.tsv  (default ~/.local/share/tt/custom.tsv)
+# The main view lists these, most-recently-tracked first, limited to the last
+# TT_RECENT_MAX (15) touched within TT_RECENT_DAYS (21) days — so it stays a
+# short "what I'm actually working on" list. Reach any sprint ticket via ^b.
+#
+# Usage:
+#   tt                 open the picker
+#   tt stop            stop tracking, prompting for a note
+#   tt pause           stop tracking without a note (resume later)
+#   tt resume          continue the most recent interval (same tag)
+#   tt status          print current ticket/task + elapsed
+#   tt start KEY       start/switch to KEY
+#   tt add TEXT...     start (and remember) a ticket key or free-text task
+#
+# Picker keys:
+#   enter start/switch · ^b browse sprints · ^f finish · ^s pause/resume
+#   ^r refetch · ^x remove   (ctrl-p is left to fzf for previous-item nav)
+#
+# ^b browses the board's other active/future sprints (Shortlist, Longlist, the
+# next Control Sprint, …): pick a sprint, then a ticket; it's tracked and kept
+# in the main view (marked "other sprint") until you remove it with ^x.
+set -euo pipefail
+
+# Find tt-tickets next to this script (robust inside a tmux popup where ~/bin
+# may not be on PATH), falling back to a PATH lookup.
+_dir="$(cd "$(dirname "$0")" 2>/dev/null && pwd || true)"
+if [ -n "$_dir" ] && [ -x "$_dir/tt-tickets" ]; then
+  TT_TICKETS="${TT_TICKETS:-$_dir/tt-tickets}"
+else
+  TT_TICKETS="${TT_TICKETS:-tt-tickets}"
+fi
+JQ="${JQ:-/usr/bin/jq}"
+CUSTOM_FILE="${TT_CUSTOM_FILE:-${XDG_DATA_HOME:-$HOME/.local/share}/tt/custom.tsv}"
+KEY_RE='^[A-Z][A-Z0-9]*-[0-9]+$'
+# Main view shows your remembered entries, most-recently-tracked first, limited
+# to the last RECENT_MAX of them that were touched within RECENT_DAYS days.
+RECENT_MAX="${TT_RECENT_MAX:-15}"
+RECENT_DAYS="${TT_RECENT_DAYS:-21}"
+
+# ---- small helpers ---------------------------------------------------------
+
+trunc() { local s="$1" n="$2"; if [ "${#s}" -gt "$n" ]; then printf '%s…' "${s:0:n-1}"; else printf '%s' "$s"; fi; }
+trim()  { local s="$1"; s="${s#"${s%%[![:space:]]*}"}"; s="${s%"${s##*[![:space:]]}"}"; printf '%s' "$s"; }
+
+# ---- timewarrior helpers ---------------------------------------------------
+
+is_active()   { [ "$(timew get dom.active 2>/dev/null || echo 0)" = "1" ]; }
+current_tag() { timew get dom.active.tag.1 2>/dev/null || true; }
+last_tag()    { timew export 2>/dev/null | "$JQ" -r '.[-1].tags[0] // empty' 2>/dev/null || true; }
+
+# Distinct tags tracked since $1 (a timew basic-ISO cutoff, e.g. 20260728T000000Z;
+# empty = no cutoff), most-recently-touched first. One tag per line.
+recent_tags() {
+  local cutoff="$1"
+  timew export 2>/dev/null | "$JQ" -r --arg c "$cutoff" '
+      map(select((.tags | length > 0) and ($c == "" or .start >= $c)))
+      | group_by(.tags[0])
+      | map({tag: .[0].tags[0], last: (map(.start) | max)})
+      | sort_by(.last) | reverse | .[].tag' 2>/dev/null || true
+}
+
+# Human label for a tag: custom entry, then sprint title, else the tag itself.
+label_for() {
+  local tag="$1" t=""
+  if [ -f "$CUSTOM_FILE" ]; then
+    t="$(awk -F'\t' -v k="$tag" '$1==k{print $2; exit}' "$CUSTOM_FILE")"
+    [ -n "$t" ] && { printf '%s' "$t"; return; }
+  fi
+  t="$("$TT_TICKETS" 2>/dev/null | awk -F'\t' -v k="$tag" '$1==k{print $4; exit}')"
+  printf '%s' "${t:-$tag}"
+}
+
+# Display form of a tag: "KEY  title" for tickets, just the text for tasks.
+display_label() {
+  local tag="$1" label; label="$(label_for "$tag")"
+  if [ "$label" = "$tag" ]; then printf '%s' "$tag"
+  else printf '%s  %s' "$tag" "$(trunc "$label" 55)"; fi
+}
+
+# Elapsed time of the active interval, formatted like "7m" or "1h07m".
+elapsed_human() {
+  local start_iso start now s
+  start_iso="$(timew get dom.active.start 2>/dev/null || true)"
+  [ -n "$start_iso" ] || { printf '0m'; return; }
+  start_iso="${start_iso%Z}"
+  start="$(date -j -f '%Y-%m-%dT%H:%M:%S' "$start_iso" +%s 2>/dev/null || echo 0)"
+  now="$(date +%s)"; s=$(( now - start )); (( s < 0 )) && s=0
+  if (( s < 3600 )); then printf '%dm' $(( s / 60 ))
+  else printf '%dh%02dm' $(( s / 3600 )) $(( (s % 3600) / 60 )); fi
+}
+
+# Close the active interval. timewarrior refuses to stop a zero-length
+# interval (start == now, same second); discard it with cancel in that case.
+stop_active() {
+  timew stop >/dev/null 2>&1 || timew cancel >/dev/null 2>&1 || true
+}
+
+# Read a one-line note for $1; empty input = skip. Annotates the active
+# interval when non-empty. Must run while the interval is still active.
+annotate_active() {
+  local label="$1" note=""
+  read -e -r -p "note for ${label} (enter to skip)> " note || note=""
+  if [ -n "$note" ]; then timew annotate "$note" >/dev/null; fi
+}
+
+# ---- custom entry store ----------------------------------------------------
+
+# add_custom TAG LABEL [MARKER]: remember a reusable entry. MARKER is the badge
+# shown in the picker ("off-board", "task", "other sprint"); when omitted it is
+# derived from the tag shape. custom.tsv is TAG<TAB>LABEL<TAB>MARKER (a missing
+# third column on legacy rows is fine — the marker is derived at display time).
+add_custom() {
+  local tag="$1" label="$2" marker="${3:-}"
+  [ -n "$tag" ] || return 0
+  if [ -z "$marker" ]; then
+    if printf '%s' "$tag" | grep -qE "$KEY_RE"; then marker="off-board"; else marker="task"; fi
+  fi
+  mkdir -p "$(dirname "$CUSTOM_FILE")"
+  if [ -f "$CUSTOM_FILE" ] && awk -F'\t' -v k="$tag" '$1==k{f=1} END{exit !f}' "$CUSTOM_FILE"; then
+    return 0   # already remembered
+  fi
+  printf '%s\t%s\t%s\n' "$tag" "$label" "$marker" >> "$CUSTOM_FILE"
+}
+
+remove_custom() {
+  local tag="$1" tmp
+  [ -f "$CUSTOM_FILE" ] || return 0
+  tmp="$(mktemp)"
+  awk -F'\t' -v k="$tag" '$1!=k' "$CUSTOM_FILE" > "$tmp" && mv "$tmp" "$CUSTOM_FILE"
+}
+
+# ---- actions ---------------------------------------------------------------
+
+# start_or_switch KEY: switch = note the current interval, stop, start KEY.
+start_or_switch() {
+  local key="$1" cur
+  [ -n "$key" ] || return 0
+  if is_active; then
+    cur="$(current_tag)"
+    if [ "$cur" = "$key" ]; then echo "already tracking $(display_label "$key")"; return 0; fi
+    annotate_active "$(display_label "$cur")"
+    stop_active
+  fi
+  timew start "$key" >/dev/null
+  echo "tracking $(display_label "$key")"
+}
+
+# add TEXT: classify a typed entry, remember it, and start tracking it.
+add_entry() {
+  local q tag label
+  q="$(trim "$*")"
+  [ -n "$q" ] || return 0
+  if printf '%s' "$q" | grep -qiE "$KEY_RE"; then
+    tag="$(printf '%s' "$q" | tr '[:lower:]' '[:upper:]')"
+    label="$("$TT_TICKETS" --issue "$tag" 2>/dev/null | awk -F'\t' 'NR==1{print $4}' || true)"
+    [ -n "$label" ] || label="$tag"
+  else
+    tag="$q"; label="$q"
+  fi
+  add_custom "$tag" "$label"
+  start_or_switch "$tag"
+}
+
+do_stop() {
+  if ! is_active; then echo "not tracking"; return 0; fi
+  local cur; cur="$(current_tag)"
+  annotate_active "$(display_label "$cur")"
+  stop_active
+  echo "stopped $(display_label "$cur")"
+}
+
+do_pause() {
+  if ! is_active; then echo "not tracking"; return 0; fi
+  local cur; cur="$(current_tag)"
+  stop_active
+  echo "paused $(display_label "$cur")"
+}
+
+do_resume() {
+  if is_active; then echo "already tracking $(display_label "$(current_tag)")"; return 0; fi
+  if timew continue >/dev/null 2>&1; then echo "resumed $(display_label "$(current_tag)")"
+  else echo "nothing to resume"; fi
+}
+
+# pause/resume toggle: pause when tracking, resume when idle.
+do_toggle() {
+  if is_active; then do_pause; else do_resume; fi
+}
+
+do_status() {
+  if is_active; then echo "$(display_label "$(current_tag)") · $(elapsed_human)"
+  else echo "not tracking"; fi
+}
+
+# ---- picker ----------------------------------------------------------------
+
+# Rows for fzf: SRC<TAB>TAG<TAB>DISPLAY. The main view is your remembered
+# entries (custom.tsv), ordered by most-recently-tracked, limited to the last
+# RECENT_MAX touched within RECENT_DAYS days. The running/paused item is omitted
+# (it shows in the header). Sprint tickets are reached via ^b browse, not here.
+build_rows() {
+  local cur cutoff
+  if is_active; then cur="$(current_tag)"; else cur="$(last_tag)"; fi
+  [ -f "$CUSTOM_FILE" ] || return 0
+  cutoff="$(date -u -v-"${RECENT_DAYS}"d +%Y%m%dT%H%M%SZ 2>/dev/null || true)"
+  recent_tags "$cutoff" | awk -F'\t' -v cur="$cur" -v max="$RECENT_MAX" -v cf="$CUSTOM_FILE" '
+      BEGIN {
+        while ((getline line < cf) > 0) {
+          n = split(line, a, "\t")
+          if (n >= 1) { has[a[1]] = 1; lbl[a[1]] = a[2]; mk[a[1]] = a[3] }
+        }
+      }
+      # stdin: recent tags, most-recent first, one per line
+      {
+        tag = $1
+        if (tag == "" || tag == cur || seen[tag]++) next
+        if (!(tag in has)) next            # only show remembered entries
+        if (++cnt > max) exit
+        label = lbl[tag]; marker = mk[tag]
+        if (label == "") label = tag
+        if (marker == "") marker = (tag ~ /^[A-Z][A-Z0-9]*-[0-9]+$/) ? "off-board" : "task"
+        if (length(label) > 55) label = substr(label, 1, 54) "…"
+        if (label == tag) disp = sprintf("%-11s   · %s", tag, marker)
+        else              disp = sprintf("%-11s %s   · %s", tag, label, marker)
+        printf "recent\t%s\t%s\n", tag, disp
+      }'
+}
+
+# Rows for the sprint drill-down: same shape as build_rows but from a specific
+# sprint's issues, plus a 4th field carrying the title (for remembering it).
+# fzf shows field 3; we read field 2 (tag) and field 4 (title) on selection.
+build_sprint_rows() {
+  local sid="$1" cur
+  if is_active; then cur="$(current_tag)"; else cur="$(last_tag)"; fi
+  "$TT_TICKETS" --sprint "$sid" 2>/dev/null | awk -F'\t' -v cur="$cur" '
+      # raw ticket cols: $1=key $2=type $3=status $4=summary
+      $3=="Fertig" || $3=="Done" { next }
+      NF>=4 {
+        tag=$1
+        if (tag==cur || seen[tag]++) next
+        printf "sprint\t%s\t%-9s %s   · %s %s\t%s\n", tag, tag, $4, $2, $3, $4
+      }'
+}
+
+# ctrl-b: drill into a sprint on the board, pick a ticket, and track it. Two fzf
+# stages (sprint, then ticket); Esc at either returns to the caller. The chosen
+# ticket is remembered so it stays in the main view; marker is "sprint" for the
+# active sprint, "other sprint" for a future one.
+do_browse() {
+  local srow sid sname sstate trow tag title marker
+  srow="$("$TT_TICKETS" --sprints 2>/dev/null \
+      | awk -F'\t' 'NF>=3 { d=$3; if ($2=="active") d=d "   · active"; printf "%s\t%s\t%s\t%s\n", $1, $3, $2, d }' \
+      | fzf --ansi --delimiter='\t' --with-nth=4 \
+            --prompt='sprint> ' --header='pick a sprint · esc to go back')" || return 0
+  [ -n "$srow" ] || return 0
+  sid="$(cut -f1 <<<"$srow")"
+  sname="$(cut -f2 <<<"$srow")"
+  sstate="$(cut -f3 <<<"$srow")"
+  [ -n "$sid" ] || return 0
+
+  trow="$(build_sprint_rows "$sid" \
+      | fzf --ansi --delimiter='\t' --with-nth=3 \
+            --prompt="${sname}> " --header="pick a ticket in ${sname} · esc to go back")" || return 0
+  [ -n "$trow" ] || return 0
+  tag="$(cut -f2 <<<"$trow")"
+  title="$(cut -f4 <<<"$trow")"
+  [ -n "$tag" ] || return 0
+  if [ "$sstate" = "active" ]; then marker="sprint"; else marker="other sprint"; fi
+  add_custom "$tag" "${title:-$tag}" "$marker"
+  start_or_switch "$tag"
+}
+
+picker_header() {
+  local state
+  if is_active; then
+    state="▶ running · $(display_label "$(current_tag)") · $(elapsed_human)"
+  else
+    local last; last="$(last_tag)"
+    if [ -n "$last" ]; then state="⏸ paused · $(display_label "$last")"
+    else state="not tracking"; fi
+  fi
+  printf '%s\nenter start/switch · ^b browse sprints · ^f finish · ^s pause/resume · ^r refetch · ^x remove' "$state"
+}
+
+main() {
+  # Start each picker view clean. fzf restores the pre-fzf screen on exit, so
+  # without this the note/tracking output from the previous action (before a
+  # ctrl-b/ctrl-r/ctrl-x re-exec) piles up and reads like a redundant prompt.
+  [ -t 1 ] && clear 2>/dev/null || true
+  local out rc=0
+  out="$(build_rows | fzf \
+      --ansi --delimiter='\t' --with-nth=3 \
+      --print-query --expect=ctrl-b,ctrl-f,ctrl-s,ctrl-r,ctrl-x \
+      --prompt='tt> ' --header="$(picker_header)")" || rc=$?
+
+  [ "$rc" = "130" ] && exit 0   # Esc / Ctrl-C
+
+  local query key line tag
+  query="$(sed -n 1p <<<"$out")"
+  key="$(sed -n 2p <<<"$out")"
+  line="$(sed -n 3p <<<"$out")"
+  tag="$(cut -f2 <<<"$line")"
+
+  # Every action loops back into the picker; only Esc/Ctrl-C (rc 130, above)
+  # closes it. The action's own output is wiped by the clear at the top of main.
+  case "$key" in
+    ctrl-b) do_browse ;;    # browse sprints -> pick a ticket
+    ctrl-f) do_stop ;;      # finish (stop + note)
+    ctrl-s) do_toggle ;;    # pause / resume
+    ctrl-r)                 # refetch the browse caches (sprint list + tickets)
+      "$TT_TICKETS" -r >/dev/null 2>&1 || true
+      "$TT_TICKETS" --sprints -r >/dev/null 2>&1 || true ;;
+    ctrl-x)                 # forget the selected entry (drops it from recents)
+      if [ -n "$tag" ]; then remove_custom "$tag"; fi ;;
+    *)
+      if [ -n "$line" ]; then start_or_switch "$tag"
+      elif [ -n "$query" ]; then add_entry "$query"; fi ;;
+  esac
+  exec "$0" pick
+}
+
+case "${1:-}" in
+  stop|finish)     do_stop ;;
+  pause)           do_pause ;;
+  resume|continue) do_resume ;;
+  toggle)          do_toggle ;;
+  browse)          do_browse ;;
+  status)          do_status ;;
+  start)           shift; start_or_switch "${1:-}" ;;
+  add|adhoc)       shift; add_entry "$@" ;;
+  ""|pick)         main ;;
+  rows)            build_rows ;;
+  -h|--help)       sed -n '2,31p' "$0" ;;
+  *)               echo "tt: unknown command: $1" >&2; exit 2 ;;
+esac
