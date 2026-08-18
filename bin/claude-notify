@@ -1,0 +1,6 @@
+#!/bin/sh
+# Wrapper around terminal-notifier that respects a global mute flag.
+# When ~/.claude/notifications-disabled exists, notifications are suppressed.
+# Called from the Stop/Notification hooks in ~/.claude/settings.json.
+[ -f "$HOME/.claude/notifications-disabled" ] && exit 0
+exec terminal-notifier "$@"

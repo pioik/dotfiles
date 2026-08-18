@@ -1,0 +1,14 @@
+#!/bin/sh
+# Toggle Claude Code desktop notifications on/off.
+# Bind this in tmux to mute/unmute without touching settings.json.
+FLAG="$HOME/.claude/notifications-disabled"
+if [ -f "$FLAG" ]; then
+    rm -f "$FLAG"
+    STATE="ON"
+    terminal-notifier -message "Notifications ON" -title "Claude Code" -sound "Ping" 2>/dev/null
+else
+    touch "$FLAG"
+    STATE="OFF"
+fi
+# When run from tmux, surface the new state in the status line.
+[ -n "$TMUX" ] && tmux display-message "Claude notifications: $STATE"
