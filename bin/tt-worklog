@@ -1,0 +1,212 @@
+#!/usr/bin/env bash
+# tt-worklog: publish tracked timewarrior intervals to Jira as worklogs.
+#
+# Part of the tt (time-track) family. Reads `timew export`, selects the closed
+# intervals whose tag is Jira-shaped (ABC-123) and not yet published, and POSTs
+# one worklog per interval to Jira. Free-text tasks (non-key tags) are ignored.
+#
+# Idempotency: published intervals are recorded in a state file keyed by their
+# start timestamp (timew intervals never overlap, so start is a unique id). This
+# NEVER writes back into timewarrior, so tt's "tags[0] is the identity" model is
+# left untouched. Re-running never double-posts.
+#
+# Commands:
+#   tt-worklog [list]                 print pending (unpublished) intervals; no network
+#   tt-worklog push [opts]            publish pending intervals (prompts y/N each)
+#     --last            only the single most-recently-closed interval
+#     --since ISO       only intervals started at/after ISO (basic form, 20260818T000000Z)
+#     --dry-run         print the exact request body; POST nothing
+#     --yes, -y         don't prompt; publish everything selected
+#
+# Config (all overridable by env):
+#   JIRA_SITE           aedifion.atlassian.net
+#   JIRA_EMAIL          okoepke@aedifion.com
+#   JIRA_TOKEN_SERVICE  jira-api-token      (Keychain service name)
+#   TT_JIRA             1                   (0 disables Jira entirely -> no-op)
+#   TT_SYNCED_FILE      ~/.local/share/tt/synced.tsv
+#
+# Uses the Jira v2 worklog API so the note is sent as a plain-text comment
+# (v3 would require the ADF document format for no benefit here).
+set -euo pipefail
+
+JIRA_SITE="${JIRA_SITE:-aedifion.atlassian.net}"
+JIRA_EMAIL="${JIRA_EMAIL:-okoepke@aedifion.com}"
+JIRA_TOKEN_SERVICE="${JIRA_TOKEN_SERVICE:-jira-api-token}"
+TT_JIRA="${TT_JIRA:-1}"
+JQ="${JQ:-/usr/bin/jq}"
+SYNCED_FILE="${TT_SYNCED_FILE:-${XDG_DATA_HOME:-$HOME/.local/share}/tt/synced.tsv}"
+KEY_RE='^[A-Z][A-Z0-9]*-[0-9]+$'
+MIN_SECONDS=60   # Jira's smallest loggable unit
+
+cmd="list"
+dry_run=0
+assume_yes=0
+only_last=0
+since=""
+
+usage() {
+  sed -n '2,26p' "$0" >&2
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    list)        cmd="list" ;;
+    push)        cmd="push" ;;
+    --last)      only_last=1 ;;
+    --since)     shift; since="${1:?--since needs an ISO timestamp}" ;;
+    --dry-run)   dry_run=1 ;;
+    -y|--yes)    assume_yes=1 ;;
+    -h|--help)   usage; exit 0 ;;
+    *)           echo "tt-worklog: unknown argument: $1" >&2; usage; exit 2 ;;
+  esac
+  shift
+done
+
+# Jira-less setup: nothing to publish.
+[ "$TT_JIRA" = "1" ] || exit 0
+
+die() { echo "tt-worklog: $*" >&2; exit 1; }
+
+no_token_msg="no Jira token in Keychain (service '$JIRA_TOKEN_SERVICE'). Set one with:
+    security add-generic-password -a \"\$USER\" -s $JIRA_TOKEN_SERVICE -w
+  then paste your token from https://id.atlassian.com/manage-profile/security/api-tokens"
+
+# POST $2 (a JSON string) to Jira path $1. Sets JIRA_BODY / JIRA_HTTP_CODE
+# ("NOTOKEN" when no Keychain token). Must not run in a command substitution.
+JIRA_HTTP_CODE=""
+JIRA_BODY=""
+jira_post() {
+  local path="$1" data="$2" token resp
+  token="$(security find-generic-password -s "$JIRA_TOKEN_SERVICE" -w 2>/dev/null || true)"
+  if [ -z "$token" ]; then JIRA_HTTP_CODE="NOTOKEN"; JIRA_BODY=""; return 0; fi
+  resp="$(curl -sS -X POST "https://${JIRA_SITE}${path}" \
+    -w $'\n%{http_code}' \
+    -u "${JIRA_EMAIL}:${token}" \
+    -H 'Accept: application/json' \
+    -H 'Content-Type: application/json' \
+    --data "$data" 2>/dev/null || true)"
+  JIRA_HTTP_CODE="${resp##*$'\n'}"
+  JIRA_BODY="${resp%$'\n'*}"
+}
+
+# Emit pending intervals as TSV: START<TAB>KEY<TAB>SECONDS<TAB>NOTE, oldest
+# first. Pending = closed, Jira-shaped tag, not already in the synced file, and
+# (if $since set) started at/after it. SECONDS is the raw interval length.
+pending_tsv() {
+  local synced_json="[]"
+  if [ -f "$SYNCED_FILE" ]; then
+    synced_json="$(cut -f1 "$SYNCED_FILE" | "$JQ" -R -s 'split("\n") | map(select(length>0))')"
+  fi
+  timew export 2>/dev/null | "$JQ" -r \
+    --argjson synced "$synced_json" \
+    --arg since "$since" \
+    --arg re "$KEY_RE" '
+    ( reduce $synced[] as $s ({}; .[$s] = true) ) as $seen
+    | map(select(
+        (.end != null)
+        and ((.tags[0] // "") | test($re))
+        and (($seen[.start] // false) | not)
+        and ($since == "" or .start >= $since)
+      ))
+    | sort_by(.start)
+    | .[]
+    | [ .start,
+        .tags[0],
+        ((.end | strptime("%Y%m%dT%H%M%SZ") | mktime)
+         - (.start | strptime("%Y%m%dT%H%M%SZ") | mktime) | tostring),
+        ((.annotation // "") | gsub("[\t\n]"; " ")) ]
+    | @tsv
+  '
+}
+
+# Human duration for $1 seconds: "45s", "7m", "1h07m".
+dur_human() {
+  local s="$1"
+  if   (( s < 60 ));   then printf '%ds' "$s"
+  elif (( s < 3600 )); then printf '%dm' $(( s / 60 ))
+  else                      printf '%dh%02dm' $(( s / 3600 )) $(( (s % 3600) / 60 )); fi
+}
+
+# Jira "started" timestamp from a timew basic-ISO UTC start (20260818T100000Z).
+started_of() {
+  TZ=UTC date -j -f '%Y%m%dT%H%M%SZ' "$1" +'%Y-%m-%dT%H:%M:%S.000+0000' 2>/dev/null || true
+}
+
+# Record a published interval so it is never posted again.
+record_synced() {
+  mkdir -p "$(dirname "$SYNCED_FILE")"
+  printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" >> "$SYNCED_FILE"
+}
+
+# Read all pending rows into an array (so per-row prompts can read the tty
+# without the here-string stealing their input). --last keeps only the newest.
+load_pending() {
+  rows=()
+  local line
+  while IFS= read -r line; do
+    [ -n "$line" ] && rows+=("$line")
+  done < <(pending_tsv)
+  if [ "$only_last" -eq 1 ] && [ "${#rows[@]}" -gt 0 ]; then
+    rows=("${rows[${#rows[@]}-1]}")
+  fi
+}
+
+do_list() {
+  load_pending
+  if [ "${#rows[@]}" -eq 0 ]; then echo "nothing pending"; return 0; fi
+  local line start key secs note
+  for line in "${rows[@]}"; do
+    IFS=$'\t' read -r start key secs note <<<"$line"
+    printf '%-11s %6s  %s  %s\n' \
+      "$key" "$(dur_human "$secs")" "$(started_of "$start")" "${note:-—}"
+  done
+  echo
+  echo "${#rows[@]} pending"
+}
+
+do_push() {
+  load_pending
+  if [ "${#rows[@]}" -eq 0 ]; then echo "nothing to publish"; return 0; fi
+
+  local line start key secs note seconds started body ans wid
+  for line in "${rows[@]}"; do
+    IFS=$'\t' read -r start key secs note <<<"$line"
+    seconds="$secs"; (( seconds < MIN_SECONDS )) && seconds="$MIN_SECONDS"
+    started="$(started_of "$start")"
+    [ -n "$started" ] || { echo "tt-worklog: bad start '$start', skipping" >&2; continue; }
+    body="$("$JQ" -n \
+      --argjson secs "$seconds" --arg started "$started" --arg comment "$note" \
+      '{timeSpentSeconds: $secs, started: $started}
+       + (if $comment == "" then {} else {comment: $comment} end)')"
+
+    if [ "$dry_run" -eq 1 ]; then
+      printf 'DRY-RUN POST /rest/api/2/issue/%s/worklog\n%s\n\n' "$key" "$body"
+      continue
+    fi
+
+    if [ "$assume_yes" -ne 1 ]; then
+      printf 'log %s  %s  note "%s"? [y/N] ' \
+        "$key" "$(dur_human "$seconds")" "${note:-—}" >&2
+      read -r ans </dev/tty || ans=""
+      case "$ans" in y|Y|yes|YES) ;; *) echo "skipped $key" >&2; continue ;; esac
+    fi
+
+    jira_post "/rest/api/2/issue/${key}/worklog" "$body"
+    case "$JIRA_HTTP_CODE" in
+      200|201)
+        wid="$(printf '%s' "$JIRA_BODY" | "$JQ" -r '.id // ""' 2>/dev/null || true)"
+        record_synced "$start" "$key" "${wid:-?}" "$seconds"
+        echo "logged $key ($(dur_human "$seconds"))"
+        ;;
+      NOTOKEN) die "$no_token_msg" ;;
+      401|403) die "Jira auth failed (HTTP $JIRA_HTTP_CODE) — check email/token" ;;
+      "")      echo "tt-worklog: could not reach Jira; $key left pending" >&2 ;;
+      *)       echo "tt-worklog: Jira returned HTTP $JIRA_HTTP_CODE for $key; left pending" >&2 ;;
+    esac
+  done
+}
+
+case "$cmd" in
+  list) do_list ;;
+  push) do_push ;;
+esac

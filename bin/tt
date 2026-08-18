@@ -3,11 +3,13 @@
 # timewarrior. Part of the tt (time-track) family; sprint tickets come from
 # tt-tickets, so TT_JIRA=0 gives a Jira-less, task-only tracker.
 #
-# Data model (the tag IS the identity; see Step 3 worklog publishing):
+# Data model (the tag IS the identity):
 #   sprint / off-board ticket -> tag = the issue key (CN-604, PLAT-989)
 #   your own task             -> tag = the text you typed (e.g. "brainstorming")
 #   annotation                -> the note ("what I did"), captured on stop/switch
-# Only tags shaped like ABC-123 are publishable as Jira worklogs.
+# When an interval closes, tt-worklog offers to publish it to Jira as a worklog
+# (only tags shaped like ABC-123; prompts y/N). Set TT_WORKLOG_AUTO=0 to disable
+# and publish manually with `tt-worklog push` / review with `tt-worklog list`.
 #
 # Everything you track (typed, or picked via ^b browse) is remembered in
 #   $XDG_DATA_HOME/tt/custom.tsv  (default ~/.local/share/tt/custom.tsv)
@@ -23,14 +25,20 @@
 #   tt status          print current ticket/task + elapsed
 #   tt start KEY       start/switch to KEY
 #   tt add TEXT...     start (and remember) a ticket key or free-text task
+#   tt link [TAG]      relate a task's most-recent interval to a Jira ticket
 #
 # Picker keys:
-#   enter start/switch · ^b browse sprints · ^f finish · ^s pause/resume
-#   ^r refetch · ^x remove   (ctrl-p is left to fzf for previous-item nav)
+#   enter start/switch · ^b browse · ^l link to ticket · ^f finish
+#   ^s pause/resume · ^r refetch · ^x remove   (^p left to fzf for prev-item nav)
 #
 # ^b browses the board's other active/future sprints (Shortlist, Longlist, the
 # next Control Sprint, …): pick a sprint, then a ticket; it's tracked and kept
 # in the main view (marked "other sprint") until you remove it with ^x.
+#
+# ^l relates the task in the header — the one you're tracking or just tracked
+# (e.g. helping a teammate) — to a real Jira ticket: pick the sprint + ticket,
+# and that task's most-recent interval is retagged to the key so its time can be
+# published with `tt-worklog push`. (`tt link TAG` links a named task instead.)
 set -euo pipefail
 
 # Find tt-tickets next to this script (robust inside a tmux popup where ~/bin
@@ -41,8 +49,20 @@ if [ -n "$_dir" ] && [ -x "$_dir/tt-tickets" ]; then
 else
   TT_TICKETS="${TT_TICKETS:-tt-tickets}"
 fi
+if [ -n "$_dir" ] && [ -x "$_dir/tt-worklog" ]; then
+  TT_WORKLOG="${TT_WORKLOG:-$_dir/tt-worklog}"
+else
+  TT_WORKLOG="${TT_WORKLOG:-tt-worklog}"
+fi
+# After an interval closes, offer to publish it to Jira (tt-worklog prompts y/N,
+# and only acts on Jira-shaped tags). Set TT_WORKLOG_AUTO=0 to disable the
+# prompt and publish manually with `tt-worklog push` instead.
+TT_WORKLOG_AUTO="${TT_WORKLOG_AUTO:-1}"
 JQ="${JQ:-/usr/bin/jq}"
 CUSTOM_FILE="${TT_CUSTOM_FILE:-${XDG_DATA_HOME:-$HOME/.local/share}/tt/custom.tsv}"
+# Records the last tracking action (running/paused/finished) so the header can
+# tell a finish apart from a pause — timew itself only knows active/not-active.
+STATE_FILE="${TT_STATE_FILE:-${XDG_DATA_HOME:-$HOME/.local/share}/tt/state}"
 KEY_RE='^[A-Z][A-Z0-9]*-[0-9]+$'
 # Main view shows your remembered entries, most-recently-tracked first, limited
 # to the last RECENT_MAX of them that were touched within RECENT_DAYS days.
@@ -53,6 +73,11 @@ RECENT_DAYS="${TT_RECENT_DAYS:-21}"
 
 trunc() { local s="$1" n="$2"; if [ "${#s}" -gt "$n" ]; then printf '%s…' "${s:0:n-1}"; else printf '%s' "$s"; fi; }
 trim()  { local s="$1"; s="${s#"${s%%[![:space:]]*}"}"; s="${s%"${s##*[![:space:]]}"}"; printf '%s' "$s"; }
+
+# Last tracking action, so the header shows "stopped" after a finish and
+# "paused" after a pause (both are "not active" to timewarrior).
+set_state() { mkdir -p "$(dirname "$STATE_FILE")"; printf '%s\n' "$1" > "$STATE_FILE"; }
+get_state() { cat "$STATE_FILE" 2>/dev/null || true; }
 
 # ---- timewarrior helpers ---------------------------------------------------
 
@@ -143,6 +168,14 @@ remove_custom() {
 
 # ---- actions ---------------------------------------------------------------
 
+# Offer to publish the just-closed interval to Jira. tt-worklog does the real
+# filtering (skips non-Jira tags and already-synced intervals) and prompts for
+# confirmation, so this is a quiet no-op for free-text tasks. Never fatal.
+maybe_publish() {
+  [ "$TT_WORKLOG_AUTO" = "1" ] || return 0
+  "$TT_WORKLOG" push --last || true
+}
+
 # start_or_switch KEY: switch = note the current interval, stop, start KEY.
 start_or_switch() {
   local key="$1" cur
@@ -152,8 +185,10 @@ start_or_switch() {
     if [ "$cur" = "$key" ]; then echo "already tracking $(display_label "$key")"; return 0; fi
     annotate_active "$(display_label "$cur")"
     stop_active
+    maybe_publish
   fi
   timew start "$key" >/dev/null
+  set_state running
   echo "tracking $(display_label "$key")"
 }
 
@@ -178,19 +213,22 @@ do_stop() {
   local cur; cur="$(current_tag)"
   annotate_active "$(display_label "$cur")"
   stop_active
+  set_state finished
   echo "stopped $(display_label "$cur")"
+  maybe_publish
 }
 
 do_pause() {
   if ! is_active; then echo "not tracking"; return 0; fi
   local cur; cur="$(current_tag)"
   stop_active
+  set_state paused
   echo "paused $(display_label "$cur")"
 }
 
 do_resume() {
   if is_active; then echo "already tracking $(display_label "$(current_tag)")"; return 0; fi
-  if timew continue >/dev/null 2>&1; then echo "resumed $(display_label "$(current_tag)")"
+  if timew continue >/dev/null 2>&1; then set_state running; echo "resumed $(display_label "$(current_tag)")"
   else echo "nothing to resume"; fi
 }
 
@@ -254,11 +292,10 @@ build_sprint_rows() {
       }'
 }
 
-# ctrl-b: drill into a sprint on the board, pick a ticket, and track it. Two fzf
-# stages (sprint, then ticket); Esc at either returns to the caller. The chosen
-# ticket is remembered so it stays in the main view; marker is "sprint" for the
-# active sprint, "other sprint" for a future one.
-do_browse() {
+# Two-stage picker: choose a sprint on the board, then a ticket in it. Echoes
+# KEY<TAB>TITLE<TAB>MARKER on selection (marker "sprint" for the active sprint,
+# "other sprint" for a future one); prints nothing on Esc/cancel at either stage.
+pick_sprint_ticket() {
   local srow sid sname sstate trow tag title marker
   srow="$("$TT_TICKETS" --sprints 2>/dev/null \
       | awk -F'\t' 'NF>=3 { d=$3; if ($2=="active") d=d "   · active"; printf "%s\t%s\t%s\t%s\n", $1, $3, $2, d }' \
@@ -278,8 +315,52 @@ do_browse() {
   title="$(cut -f4 <<<"$trow")"
   [ -n "$tag" ] || return 0
   if [ "$sstate" = "active" ]; then marker="sprint"; else marker="other sprint"; fi
-  add_custom "$tag" "${title:-$tag}" "$marker"
+  printf '%s\t%s\t%s\n' "$tag" "${title:-$tag}" "$marker"
+}
+
+# ctrl-b: drill into a sprint on the board, pick a ticket, and track it. The
+# chosen ticket is remembered so it stays in the main view.
+do_browse() {
+  local sel tag title marker
+  sel="$(pick_sprint_ticket)" || return 0
+  [ -n "$sel" ] || return 0
+  tag="$(cut -f1 <<<"$sel")"; title="$(cut -f2 <<<"$sel")"; marker="$(cut -f3 <<<"$sel")"
+  add_custom "$tag" "$title" "$marker"
   start_or_switch "$tag"
+}
+
+# ctrl-l: link a task's most-recent interval to a Jira ticket. Retags just that
+# one interval (free-text tag -> the picked key) so its tracked time becomes
+# publishable against the ticket; older sessions under the same tag are left as
+# they are. With no OLD it targets the task in the header (the one you're
+# tracking, or the last one) — that's what ^l does. `tt link TAG` targets a
+# named task; with OLD KEY TITLE MARKER the picker is skipped (tests). Never
+# stops tracking.
+do_associate() {
+  local old="$1"; shift || true
+  local newkey="${1:-}" title="${2:-}" marker="${3:-}"
+  if [ -z "$old" ]; then
+    if is_active; then old="$(current_tag)"; else old="$(last_tag)"; fi
+  fi
+  [ -n "$old" ] || { echo "nothing to link"; return 0; }
+  if [ -z "$newkey" ]; then
+    local sel; sel="$(pick_sprint_ticket)" || return 0
+    [ -n "$sel" ] || return 0
+    newkey="$(cut -f1 <<<"$sel")"; title="$(cut -f2 <<<"$sel")"; marker="$(cut -f3 <<<"$sel")"
+  fi
+  [ -n "$newkey" ] || return 0
+  if [ "$newkey" = "$old" ]; then echo "already $newkey"; return 0; fi
+  local id remaining
+  id="$(timew export 2>/dev/null | "$JQ" -r --arg t "$old" \
+      'map(select(.tags[0] == $t)) | sort_by(.start) | (.[-1].id // empty)')"
+  [ -n "$id" ] || { echo "no tracked time for $(trunc "$old" 20)"; return 0; }
+  # tag the new key first so the interval is never momentarily tagless
+  timew tag "@$id" "$newkey" >/dev/null 2>&1 || true
+  timew untag "@$id" "$old" >/dev/null 2>&1 || true
+  add_custom "$newkey" "${title:-$newkey}" "$marker"
+  remaining="$(timew export 2>/dev/null | "$JQ" -r --arg t "$old" '[.[] | select(.tags[0] == $t)] | length')"
+  [ "${remaining:-0}" = "0" ] && remove_custom "$old"
+  echo "linked $(trunc "$old" 20) → $newkey"
 }
 
 picker_header() {
@@ -288,10 +369,12 @@ picker_header() {
     state="▶ running · $(display_label "$(current_tag)") · $(elapsed_human)"
   else
     local last; last="$(last_tag)"
-    if [ -n "$last" ]; then state="⏸ paused · $(display_label "$last")"
+    if [ -n "$last" ]; then
+      if [ "$(get_state)" = "paused" ]; then state="⏸ paused · $(display_label "$last")"
+      else state="■ stopped · $(display_label "$last")"; fi
     else state="not tracking"; fi
   fi
-  printf '%s\nenter start/switch · ^b browse sprints · ^f finish · ^s pause/resume · ^r refetch · ^x remove' "$state"
+  printf '%s\nenter start/switch · ^b browse · ^l link to ticket · ^f finish · ^s pause/resume · ^r refetch · ^x remove' "$state"
 }
 
 main() {
@@ -302,7 +385,7 @@ main() {
   local out rc=0
   out="$(build_rows | fzf \
       --ansi --delimiter='\t' --with-nth=3 \
-      --print-query --expect=ctrl-b,ctrl-f,ctrl-s,ctrl-r,ctrl-x \
+      --print-query --expect=ctrl-b,ctrl-l,ctrl-f,ctrl-s,ctrl-r,ctrl-x \
       --prompt='tt> ' --header="$(picker_header)")" || rc=$?
 
   [ "$rc" = "130" ] && exit 0   # Esc / Ctrl-C
@@ -317,6 +400,7 @@ main() {
   # closes it. The action's own output is wiped by the clear at the top of main.
   case "$key" in
     ctrl-b) do_browse ;;    # browse sprints -> pick a ticket
+    ctrl-l) do_associate "" ;;   # link the current/last task -> a Jira ticket
     ctrl-f) do_stop ;;      # finish (stop + note)
     ctrl-s) do_toggle ;;    # pause / resume
     ctrl-r)                 # refetch the browse caches (sprint list + tickets)
@@ -337,11 +421,12 @@ case "${1:-}" in
   resume|continue) do_resume ;;
   toggle)          do_toggle ;;
   browse)          do_browse ;;
+  link|associate)  shift; do_associate "$@" ;;
   status)          do_status ;;
   start)           shift; start_or_switch "${1:-}" ;;
   add|adhoc)       shift; add_entry "$@" ;;
   ""|pick)         main ;;
   rows)            build_rows ;;
-  -h|--help)       sed -n '2,31p' "$0" ;;
+  -h|--help)       sed -n '2,40p' "$0" ;;
   *)               echo "tt: unknown command: $1" >&2; exit 2 ;;
 esac
