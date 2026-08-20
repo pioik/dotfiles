@@ -68,6 +68,11 @@ CUSTOM_FILE="${TT_CUSTOM_FILE:-${XDG_DATA_HOME:-$HOME/.local/share}/tt/custom.ts
 # Records the last tracking action (running/paused/finished) so the header can
 # tell a finish apart from a pause — timew itself only knows active/not-active.
 STATE_FILE="${TT_STATE_FILE:-${XDG_DATA_HOME:-$HOME/.local/share}/tt/state}"
+# Start timestamp of the CURRENT tracking session (a finish/switch/fresh start
+# opens a new one; pause→resume keeps it). timewarrior has no such marker — a
+# ticket finished and then restarted with nothing in between looks the same as a
+# pause/resume chain — so the local elapsed timer needs this to reset on finish.
+SESSION_FILE="${TT_SESSION_FILE:-${XDG_DATA_HOME:-$HOME/.local/share}/tt/session}"
 KEY_RE='^[A-Z][A-Z0-9]*-[0-9]+$'
 # Main view shows your remembered entries, most-recently-tracked first, limited
 # to the last RECENT_MAX of them that were touched within RECENT_DAYS days.
@@ -91,6 +96,16 @@ secs_human() {
 # "paused" after a pause (both are "not active" to timewarrior).
 set_state() { mkdir -p "$(dirname "$STATE_FILE")"; printf '%s\n' "$1" > "$STATE_FILE"; }
 get_state() { cat "$STATE_FILE" 2>/dev/null || true; }
+
+# Session-start marker. begin_session records the start of the interval that is
+# active right now as the boundary the elapsed timer counts from — call it right
+# after a `timew start`/`continue` that opens a NEW session (finish/switch/fresh
+# start, or a resume after a finish), but NOT after a resume-from-pause.
+get_session_start() { cat "$SESSION_FILE" 2>/dev/null || true; }
+begin_session() {
+  local st; st="$(timew export 2>/dev/null | "$JQ" -r '.[-1].start // empty' 2>/dev/null || true)"
+  mkdir -p "$(dirname "$SESSION_FILE")"; printf '%s\n' "$st" > "$SESSION_FILE"
+}
 
 # ---- timewarrior helpers ---------------------------------------------------
 
@@ -130,21 +145,25 @@ display_label() {
 # Elapsed time of the current session, formatted like "7m" or "1h07m". Pause
 # then resume closes one interval and opens a fresh one, so the active interval
 # alone would read 0 right after a resume. Instead sum the accumulated session:
-# the active interval plus every interval immediately before it that shares its
+# the newest interval plus every interval immediately before it that shares its
 # tag (i.e. the pause/resume chain), stopping at the first switch to another
-# tag. That makes pause/resume a continuous timer.
+# tag. That makes pause/resume a continuous timer, and — because the newest
+# interval is measured to its own end when closed — keeps showing the frozen
+# accumulated total while paused (the tail interval is closed then).
 elapsed_human() {
-  local now s
+  local now sess s
   now="$(date -u +%Y%m%dT%H%M%SZ)"
-  s="$(timew export 2>/dev/null | "$JQ" -r --arg now "$now" '
+  sess="$(get_session_start)"
+  s="$(timew export 2>/dev/null | "$JQ" -r --arg now "$now" --arg sess "$sess" '
       def secs(a;b): (b|strptime("%Y%m%dT%H%M%SZ")|mktime)
                     - (a|strptime("%Y%m%dT%H%M%SZ")|mktime);
       (reverse) as $r
       | ($r[0].tags[0] // "") as $tag
-      | if ($r[0].end != null) or ($tag == "") then 0
+      | if ($tag == "") then 0
         else reduce $r[] as $i ({stop:false, sum:0};
                if .stop then .
                elif (($i.tags[0] // "") == $tag)
+                    and ($sess == "" or $i.start >= $sess)
                  then .sum += secs($i.start; ($i.end // $now))
                else .stop = true end)
              | .sum
@@ -167,6 +186,17 @@ annotate_active() {
   read -e -r -p "note for ${label} (enter to skip)> " note || note=""
   if [ -n "$note" ]; then timew annotate "$note" >/dev/null; fi
 }
+
+# Like annotate_active but for a closed interval (@id), so a note can still be
+# captured when finishing from a paused state (no active interval to annotate).
+annotate_id() {
+  local id="$1" label="$2" note=""
+  read -e -r -p "note for ${label} (enter to skip)> " note || note=""
+  if [ -n "$note" ]; then timew annotate "@$id" "$note" >/dev/null 2>&1 || true; fi
+}
+
+# timew id of the most-recent (last-closed) interval; empty if none.
+last_id() { timew export 2>/dev/null | "$JQ" -r '.[-1].id // empty' 2>/dev/null || true; }
 
 # ---- custom entry store ----------------------------------------------------
 
@@ -216,6 +246,7 @@ start_or_switch() {
     maybe_publish
   fi
   timew start "$key" >/dev/null
+  begin_session   # a fresh start or a switch always opens a new session
   set_state running
   echo "tracking $(display_label "$key")"
 }
@@ -236,11 +267,23 @@ add_entry() {
   start_or_switch "$tag"
 }
 
+# Finish: stop tracking, capture a note, and publish the session. Works both
+# while running (close the active interval) and while paused (the interval is
+# already closed — annotate it by id and just finalize + publish).
 do_stop() {
-  if ! is_active; then echo "not tracking"; return 0; fi
-  local cur; cur="$(current_tag)"
-  annotate_active "$(display_label "$cur")"
-  stop_active
+  local cur id
+  if is_active; then
+    cur="$(current_tag)"
+    annotate_active "$(display_label "$cur")"
+    stop_active
+  elif [ "$(get_state)" = "paused" ]; then
+    cur="$(last_tag)"
+    [ -n "$cur" ] || { echo "not tracking"; return 0; }
+    id="$(last_id)"
+    [ -n "$id" ] && annotate_id "$id" "$(display_label "$cur")"
+  else
+    echo "not tracking"; return 0
+  fi
   set_state finished
   echo "stopped $(display_label "$cur")"
   maybe_publish
@@ -256,7 +299,12 @@ do_pause() {
 
 do_resume() {
   if is_active; then echo "already tracking $(display_label "$(current_tag)")"; return 0; fi
-  if timew continue >/dev/null 2>&1; then set_state running; echo "resumed $(display_label "$(current_tag)")"
+  local prev; prev="$(get_state)"
+  if timew continue >/dev/null 2>&1; then
+    # Resuming a pause continues the same session; resuming after a finish (or
+    # from a clean slate) starts a new one, so the timer counts from here.
+    [ "$prev" = "paused" ] || begin_session
+    set_state running; echo "resumed $(display_label "$(current_tag)")"
   else echo "nothing to resume"; fi
 }
 
@@ -267,6 +315,10 @@ do_toggle() {
 
 do_status() {
   if is_active; then echo "$(display_label "$(current_tag)") · $(elapsed_human)"
+  elif [ "$(get_state)" = "paused" ]; then
+    local last; last="$(last_tag)"
+    if [ -n "$last" ]; then echo "$(display_label "$last") · $(elapsed_human) (paused)"
+    else echo "not tracking"; fi
   else echo "not tracking"; fi
 }
 
@@ -600,7 +652,7 @@ picker_header() {
   else
     local last; last="$(last_tag)"
     if [ -n "$last" ]; then
-      if [ "$(get_state)" = "paused" ]; then state="⏸ paused · $(display_label "$last")"
+      if [ "$(get_state)" = "paused" ]; then state="⏸ paused · $(display_label "$last") · $(elapsed_human)"
       else state="■ stopped · $(display_label "$last")"; fi
     else state="not tracking"; fi
   fi

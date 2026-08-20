@@ -1,20 +1,25 @@
 #!/usr/bin/env bash
 # tt-worklog: publish tracked timewarrior intervals to Jira as worklogs.
 #
-# Part of the tt (time-track) family. Reads `timew export`, selects the closed
-# intervals whose tag is Jira-shaped (ABC-123) and not yet published, and POSTs
-# one worklog per interval to Jira. Free-text tasks (non-key tags) are ignored.
+# Part of the tt (time-track) family. Reads `timew export` and groups the closed
+# intervals into work SESSIONS — a maximal run of consecutive intervals sharing
+# one tag, i.e. a pause/resume chain up to the next finish or ticket switch. Each
+# session whose tag is Jira-shaped (ABC-123) and not yet published becomes ONE
+# worklog with the summed duration (started at the session's first interval).
+# Free-text tasks (non-key tags) are ignored.
 #
-# Idempotency: published intervals are recorded in a state file keyed by their
-# start timestamp (timew intervals never overlap, so start is a unique id). This
-# NEVER writes back into timewarrior, so tt's "tags[0] is the identity" model is
-# left untouched. Re-running never double-posts.
+# Idempotency: every interval that gets published is recorded in a state file
+# keyed by its start timestamp (timew intervals never overlap, so start is a
+# unique id). A session's pending duration counts only its not-yet-recorded
+# intervals, so re-running never double-posts and a partly-synced session logs
+# just the remainder. This NEVER writes back into timewarrior, so tt's "tags[0]
+# is the identity" model is left untouched.
 #
 # Commands:
-#   tt-worklog [list]                 print pending (unpublished) intervals; no network
-#   tt-worklog push [opts]            publish pending intervals (prompts y/N each)
-#     --last            only the single most-recently-closed interval
-#     --since ISO       only intervals started at/after ISO (basic form, 20260818T000000Z)
+#   tt-worklog [list]                 print pending (unpublished) sessions; no network
+#   tt-worklog push [opts]            publish pending sessions (prompts y/N each)
+#     --last            only the most-recently-finished session
+#     --since ISO       only sessions started at/after ISO (basic form, 20260818T000000Z)
 #     --dry-run         print the exact request body; POST nothing
 #     --yes, -y         don't prompt; publish everything selected
 #
@@ -89,9 +94,16 @@ jira_post() {
   JIRA_BODY="${resp%$'\n'*}"
 }
 
-# Emit pending intervals as TSV: START<TAB>KEY<TAB>SECONDS<TAB>NOTE, oldest
-# first. Pending = closed, Jira-shaped tag, not already in the synced file, and
-# (if $since set) started at/after it. SECONDS is the raw interval length.
+# Emit pending sessions as TSV, oldest first:
+#   START<TAB>KEY<TAB>SECONDS<TAB>STARTS<TAB>NOTE
+# A session is a maximal run of consecutive closed intervals sharing one tag.
+# Pending = Jira-shaped tag, with at least one interval not yet in the synced
+# file, and (if $since set) whose earliest pending interval started at/after it.
+# SECONDS sums only the not-yet-synced intervals; START is that subset's earliest
+# start; STARTS is the comma-separated list of those starts (so publishing can
+# record each one as synced); NOTE joins their distinct annotations. NOTE comes
+# last because it is the only field that may be empty — with a tab IFS an empty
+# middle field would collapse and shift the columns.
 pending_tsv() {
   local synced_json="[]"
   if [ -f "$SYNCED_FILE" ]; then
@@ -101,20 +113,29 @@ pending_tsv() {
     --argjson synced "$synced_json" \
     --arg since "$since" \
     --arg re "$KEY_RE" '
+    def secs(s;e): (e|strptime("%Y%m%dT%H%M%SZ")|mktime)
+                  - (s|strptime("%Y%m%dT%H%M%SZ")|mktime);
     ( reduce $synced[] as $s ({}; .[$s] = true) ) as $seen
-    | map(select(
-        (.end != null)
-        and ((.tags[0] // "") | test($re))
-        and (($seen[.start] // false) | not)
-        and ($since == "" or .start >= $since)
-      ))
+    | map(select(.end != null))
+    | sort_by(.start)
+    # fold consecutive same-tag intervals into sessions (arrays of intervals)
+    | reduce .[] as $i ([];
+        if (length == 0) or ((.[-1][-1].tags[0] // "") != ($i.tags[0] // ""))
+        then . + [[$i]]
+        else (.[0:-1] + [ .[-1] + [$i] ]) end)
+    | map({ key: (.[0].tags[0] // ""),
+            unsynced: [ .[] | select(($seen[.start] // false) | not) ] })
+    | map(select((.key | test($re)) and (.unsynced | length > 0)))
+    | map({ start:  (.unsynced | map(.start) | min),
+            key:    .key,
+            secs:   (.unsynced | map(secs(.start; .end)) | add),
+            note:   (.unsynced | map(.annotation // "")
+                     | map(select(. != "")) | unique | join("; ")),
+            starts: (.unsynced | map(.start) | join(",")) })
+    | map(select($since == "" or .start >= $since))
     | sort_by(.start)
     | .[]
-    | [ .start,
-        .tags[0],
-        ((.end | strptime("%Y%m%dT%H%M%SZ") | mktime)
-         - (.start | strptime("%Y%m%dT%H%M%SZ") | mktime) | tostring),
-        ((.annotation // "") | gsub("[\t\n]"; " ")) ]
+    | [ .start, .key, (.secs | tostring), .starts, (.note | gsub("[\t\n]"; " ")) ]
     | @tsv
   '
 }
@@ -138,8 +159,18 @@ record_synced() {
   printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" >> "$SYNCED_FILE"
 }
 
-# Read all pending rows into an array (so per-row prompts can read the tty
-# without the here-string stealing their input). --last keeps only the newest.
+# Record every interval of a just-published session (STARTS is comma-separated)
+# so none of them is ever offered again. All rows share the worklog id ($2) and
+# the session's total seconds ($4); only column 1 (start) is read for dedup.
+record_synced_session() {
+  local starts="$1" key="$2" wid="$3" secs="$4" s
+  local IFS=,
+  for s in $starts; do record_synced "$s" "$key" "$wid" "$secs"; done
+}
+
+# Read all pending session rows into an array (so per-row prompts can read the
+# tty without the here-string stealing their input). --last keeps only the
+# newest session.
 load_pending() {
   rows=()
   local line
@@ -154,9 +185,9 @@ load_pending() {
 do_list() {
   load_pending
   if [ "${#rows[@]}" -eq 0 ]; then echo "nothing pending"; return 0; fi
-  local line start key secs note
+  local line start key secs starts note
   for line in "${rows[@]}"; do
-    IFS=$'\t' read -r start key secs note <<<"$line"
+    IFS=$'\t' read -r start key secs starts note <<<"$line"
     printf '%-11s %6s  %s  %s\n' \
       "$key" "$(dur_human "$secs")" "$(started_of "$start")" "${note:-—}"
   done
@@ -168,9 +199,9 @@ do_push() {
   load_pending
   if [ "${#rows[@]}" -eq 0 ]; then echo "nothing to publish"; return 0; fi
 
-  local line start key secs note seconds started body ans wid
+  local line start key secs starts note seconds started body ans wid
   for line in "${rows[@]}"; do
-    IFS=$'\t' read -r start key secs note <<<"$line"
+    IFS=$'\t' read -r start key secs starts note <<<"$line"
     seconds="$secs"; (( seconds < MIN_SECONDS )) && seconds="$MIN_SECONDS"
     started="$(started_of "$start")"
     [ -n "$started" ] || { echo "tt-worklog: bad start '$start', skipping" >&2; continue; }
@@ -195,7 +226,7 @@ do_push() {
     case "$JIRA_HTTP_CODE" in
       200|201)
         wid="$(printf '%s' "$JIRA_BODY" | "$JQ" -r '.id // ""' 2>/dev/null || true)"
-        record_synced "$start" "$key" "${wid:-?}" "$seconds"
+        record_synced_session "$starts" "$key" "${wid:-?}" "$seconds"
         echo "logged $key ($(dur_human "$seconds"))"
         ;;
       NOTOKEN) die "$no_token_msg" ;;
