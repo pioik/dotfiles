@@ -23,17 +23,22 @@
 #   tt pause           stop tracking without a note (resume later)
 #   tt resume          continue the most recent interval (same tag)
 #   tt status          print current ticket/task + elapsed
+#   tt today           per-ticket rollup of everything tracked today, + total
 #   tt start KEY       start/switch to KEY
 #   tt add TEXT...     start (and remember) a ticket key or free-text task
 #   tt link [TAG]      relate a task's most-recent interval to a Jira ticket
 #
 # Picker keys:
-#   enter start/switch · ^b browse · ^l link to ticket · ^f finish
-#   ^s pause/resume · ^r refetch · ^x remove   (^p left to fzf for prev-item nav)
+#   enter start/switch · ^b browse · ^l link · ^f finish · ^s start/stop
+#   ^t today · ^x remove   (^p left to fzf for prev-item nav)
+# ^r refetch lives in the browse views (^b), where the cached board/sprint
+# lists are shown; the main view is built from local data and needs no refetch.
 #
-# ^b browses the board's other active/future sprints (Shortlist, Longlist, the
-# next Control Sprint, …): pick a sprint, then a ticket; it's tracked and kept
-# in the main view (marked "other sprint") until you remove it with ^x.
+# ^b opens the browser on your default board's active sprint. From there: enter
+# tracks the highlighted ticket; ^s browses that board's other active/future
+# sprints (Shortlist, Longlist, the next Control Sprint, …); ^b browses other
+# boards (pick a board, then a sprint, then a ticket). Picked tickets are kept in
+# the main view (marked "sprint"/"other sprint") until you remove them with ^x.
 #
 # ^l relates the task in the header — the one you're tracking or just tracked
 # (e.g. helping a teammate) — to a real Jira ticket: pick the sprint + ticket,
@@ -73,6 +78,14 @@ RECENT_DAYS="${TT_RECENT_DAYS:-21}"
 
 trunc() { local s="$1" n="$2"; if [ "${#s}" -gt "$n" ]; then printf '%s…' "${s:0:n-1}"; else printf '%s' "$s"; fi; }
 trim()  { local s="$1"; s="${s#"${s%%[![:space:]]*}"}"; s="${s%"${s##*[![:space:]]}"}"; printf '%s' "$s"; }
+
+# Seconds -> "45s" / "7m" / "1h07m".
+secs_human() {
+  local s="$1"
+  if   (( s < 60 ));   then printf '%ds' "$s"
+  elif (( s < 3600 )); then printf '%dm' $(( s / 60 ))
+  else printf '%dh%02dm' $(( s / 3600 )) $(( (s % 3600) / 60 )); fi
+}
 
 # Last tracking action, so the header shows "stopped" after a finish and
 # "paused" after a pause (both are "not active" to timewarrior).
@@ -114,14 +127,29 @@ display_label() {
   else printf '%s  %s' "$tag" "$(trunc "$label" 55)"; fi
 }
 
-# Elapsed time of the active interval, formatted like "7m" or "1h07m".
+# Elapsed time of the current session, formatted like "7m" or "1h07m". Pause
+# then resume closes one interval and opens a fresh one, so the active interval
+# alone would read 0 right after a resume. Instead sum the accumulated session:
+# the active interval plus every interval immediately before it that shares its
+# tag (i.e. the pause/resume chain), stopping at the first switch to another
+# tag. That makes pause/resume a continuous timer.
 elapsed_human() {
-  local start_iso start now s
-  start_iso="$(timew get dom.active.start 2>/dev/null || true)"
-  [ -n "$start_iso" ] || { printf '0m'; return; }
-  start_iso="${start_iso%Z}"
-  start="$(date -j -f '%Y-%m-%dT%H:%M:%S' "$start_iso" +%s 2>/dev/null || echo 0)"
-  now="$(date +%s)"; s=$(( now - start )); (( s < 0 )) && s=0
+  local now s
+  now="$(date -u +%Y%m%dT%H%M%SZ)"
+  s="$(timew export 2>/dev/null | "$JQ" -r --arg now "$now" '
+      def secs(a;b): (b|strptime("%Y%m%dT%H%M%SZ")|mktime)
+                    - (a|strptime("%Y%m%dT%H%M%SZ")|mktime);
+      (reverse) as $r
+      | ($r[0].tags[0] // "") as $tag
+      | if ($r[0].end != null) or ($tag == "") then 0
+        else reduce $r[] as $i ({stop:false, sum:0};
+               if .stop then .
+               elif (($i.tags[0] // "") == $tag)
+                 then .sum += secs($i.start; ($i.end // $now))
+               else .stop = true end)
+             | .sum
+        end' 2>/dev/null || echo 0)"
+  [ -n "$s" ] || s=0; (( s < 0 )) && s=0
   if (( s < 3600 )); then printf '%dm' $(( s / 60 ))
   else printf '%dh%02dm' $(( s / 3600 )) $(( (s % 3600) / 60 )); fi
 }
@@ -242,6 +270,50 @@ do_status() {
   else echo "not tracking"; fi
 }
 
+# ---- day overview ----------------------------------------------------------
+
+# tt today: a per-tag rollup of everything tracked in the local day, summed and
+# ordered by time spent, including the currently-running interval. Pure time
+# report — duration, what it was, and any notes you left. Intervals that began
+# before midnight are clamped to the start of the day so the total is the day's.
+do_today() {
+  local now day_start rows total=0
+  now="$(date -u +%Y%m%dT%H%M%SZ)"
+  day_start="$(date -u -r "$(date -v0H -v0M -v0S +%s)" +%Y%m%dT%H%M%SZ 2>/dev/null || echo '')"
+  rows="$(timew export today 2>/dev/null | "$JQ" -r \
+      --arg now "$now" --arg day "$day_start" '
+      def secs(s;e): (e|strptime("%Y%m%dT%H%M%SZ")|mktime)
+                    - (s|strptime("%Y%m%dT%H%M%SZ")|mktime);
+      map({tag:(.tags[0] // "(untagged)"),
+           secs: secs((if $day != "" and .start < $day then $day else .start end); (.end // $now)),
+           active: (.end == null),
+           note: (.annotation // "")})
+      | group_by(.tag)
+      | map({tag: .[0].tag,
+             secs: (map(.secs) | add),
+             active: (map(.active) | any),
+             notes: (map(.note) | map(select(. != "")) | unique | join("; "))})
+      | sort_by(.secs) | reverse
+      | .[] | [.tag, (.secs|tostring), (if .active then "1" else "0" end), .notes] | @tsv
+  ')"
+
+  printf 'Today · %s\n\n' "$(date +'%a %Y-%m-%d')"
+  if [ -z "$rows" ]; then echo "  nothing tracked today"; return 0; fi
+
+  local tag secs active notes flag
+  while IFS=$'\t' read -r tag secs active notes; do
+    [ -n "$tag" ] || continue
+    total=$(( total + secs ))
+    flag=""; [ "$active" = "1" ] && flag=" ▶"
+    printf '  %-7s  %s%s\n' "$(secs_human "$secs")" "$(display_label "$tag")" "$flag"
+    [ -n "$notes" ] && printf '           %s\n' "$notes"
+  done <<< "$rows"
+
+  printf '  %s\n' "-----------------------------------"
+  printf '  %-7s  total\n' "$(secs_human "$total")"
+  if is_active; then printf '  (includes ▶ %s still running)\n' "$(display_label "$(current_tag)")"; fi
+}
+
 # ---- picker ----------------------------------------------------------------
 
 # Rows for fzf: SRC<TAB>TAG<TAB>DISPLAY. The main view is your remembered
@@ -279,10 +351,13 @@ build_rows() {
 # Rows for the sprint drill-down: same shape as build_rows but from a specific
 # sprint's issues, plus a 4th field carrying the title (for remembering it).
 # fzf shows field 3; we read field 2 (tag) and field 4 (title) on selection.
+# A sid of "board:<id>" (id may be empty = default board) means "all issues on
+# the board" rather than a single sprint — that's the "all tickets" browse entry.
 build_sprint_rows() {
   local sid="$1" cur
   if is_active; then cur="$(current_tag)"; else cur="$(last_tag)"; fi
-  "$TT_TICKETS" --sprint "$sid" 2>/dev/null | awk -F'\t' -v cur="$cur" '
+  if [ "${sid#board:}" != "$sid" ]; then ttt "${sid#board:}" --board-issues 2>/dev/null
+  else "$TT_TICKETS" --sprint "$sid" 2>/dev/null; fi | awk -F'\t' -v cur="$cur" '
       # raw ticket cols: $1=key $2=type $3=status $4=summary
       $3=="Fertig" || $3=="Done" { next }
       NF>=4 {
@@ -292,50 +367,205 @@ build_sprint_rows() {
       }'
 }
 
-# Two-stage picker: choose a sprint on the board, then a ticket in it. Echoes
-# KEY<TAB>TITLE<TAB>MARKER on selection (marker "sprint" for the active sprint,
-# "other sprint" for a future one); prints nothing on Esc/cancel at either stage.
-pick_sprint_ticket() {
-  local srow sid sname sstate trow tag title marker
-  srow="$("$TT_TICKETS" --sprints 2>/dev/null \
-      | awk -F'\t' 'NF>=3 { d=$3; if ($2=="active") d=d "   · active"; printf "%s\t%s\t%s\t%s\n", $1, $3, $2, d }' \
-      | fzf --ansi --delimiter='\t' --with-nth=4 \
-            --prompt='sprint> ' --header='pick a sprint · esc to go back')" || return 0
-  [ -n "$srow" ] || return 0
-  sid="$(cut -f1 <<<"$srow")"
-  sname="$(cut -f2 <<<"$srow")"
-  sstate="$(cut -f3 <<<"$srow")"
-  [ -n "$sid" ] || return 0
-
-  trow="$(build_sprint_rows "$sid" \
-      | fzf --ansi --delimiter='\t' --with-nth=3 \
-            --prompt="${sname}> " --header="pick a ticket in ${sname} · esc to go back")" || return 0
-  [ -n "$trow" ] || return 0
-  tag="$(cut -f2 <<<"$trow")"
-  title="$(cut -f4 <<<"$trow")"
-  [ -n "$tag" ] || return 0
-  if [ "$sstate" = "active" ]; then marker="sprint"; else marker="other sprint"; fi
-  printf '%s\t%s\t%s\n' "$tag" "${title:-$tag}" "$marker"
+# Run tt-tickets with an optional board-id override ($1; empty = default board).
+# Sprint listing keys off JIRA_BOARD_ID, so browsing another board is just a
+# matter of pointing tt-tickets at that board's id.
+ttt() {
+  local bid="$1"; shift
+  if [ -n "$bid" ]; then JIRA_BOARD_ID="$bid" "$TT_TICKETS" "$@"
+  else "$TT_TICKETS" "$@"; fi
 }
 
-# ctrl-b: drill into a sprint on the board, pick a ticket, and track it. The
-# chosen ticket is remembered so it stays in the main view.
-do_browse() {
-  local sel tag title marker
-  sel="$(pick_sprint_ticket)" || return 0
+# Force a refetch of a ticket list's cache ($1 = the sid build_sprint_rows takes):
+# a "board:<id>" sentinel refetches the whole board, anything else a sprint id.
+refetch_tickets() {
+  local sid="$1"
+  if [ "${sid#board:}" != "$sid" ]; then ttt "${sid#board:}" --board-issues -r >/dev/null 2>&1 || true
+  else "$TT_TICKETS" --sprint "$sid" -r >/dev/null 2>&1 || true; fi
+}
+
+# Sprint rows for a board ($1 board id, empty = default). Active sprint(s) come
+# first so fzf's cursor lands on the active one, then an "All tickets" entry
+# (id "board:<bid>", state "all") that searches the whole board, then the rest.
+# Cols: ID NAME STATE DISPLAY — fzf shows DISPLAY (field 4); callers read the
+# first three.
+sprint_rows() {
+  local bid="$1"
+  ttt "$bid" --sprints 2>/dev/null | awk -F'\t' -v bid="$bid" '
+      NF>=3 {
+        d=$3; if ($2=="active") d=d "   · active"
+        line=sprintf("%s\t%s\t%s\t%s", $1, $3, $2, d)
+        if ($2=="active") act[++na]=line; else rest[++nr]=line
+      }
+      END {
+        for (i=1;i<=na;i++) print act[i]
+        printf "board:%s\tAll tickets\tall\tAll tickets on this board\n", bid
+        for (i=1;i<=nr;i++) print rest[i]
+      }'
+}
+
+# Id + name of a board's active sprint ($1 board id, empty = default), tab-
+# separated; empty when the board has no active sprint.
+active_sprint() {
+  local bid="$1"
+  ttt "$bid" --sprints 2>/dev/null | awk -F'\t' '$2=="active"{print $1 "\t" $3; exit}'
+}
+
+# Pick a sprint on a board ($1 board id, empty = default). Echoes
+# ID<TAB>NAME<TAB>STATE, or nothing on esc/cancel. ^r refetches the (cached)
+# sprint list for the board and re-renders.
+pick_sprint() {
+  local bid="$1" srow key out rc
+  while :; do
+    rc=0
+    out="$(sprint_rows "$bid" \
+        | fzf --ansi --delimiter='\t' --with-nth=4 --expect=ctrl-r \
+              --prompt='sprint> ' --header='pick a sprint · ^r refetch · esc to go back')" || rc=$?
+    [ "$rc" = 130 ] && return 0
+    key="$(sed -n 1p <<<"$out")"; srow="$(sed -n 2p <<<"$out")"
+    if [ "$key" = "ctrl-r" ]; then ttt "$bid" --sprints -r >/dev/null 2>&1 || true; continue; fi
+    [ -n "$srow" ] || return 0
+    printf '%s\t%s\t%s\n' "$(cut -f1 <<<"$srow")" "$(cut -f2 <<<"$srow")" "$(cut -f3 <<<"$srow")"
+    return 0
+  done
+}
+
+# Pick a ticket in a sprint ($1 id, $2 name, $3 state). Echoes
+# KEY<TAB>TITLE<TAB>MARKER ("sprint" for the active sprint, "other sprint"
+# otherwise), or nothing on esc/cancel. ^r refetches the ticket cache for this
+# sprint/board and re-renders.
+pick_ticket() {
+  local sid="$1" sname="$2" sstate="$3" trow key out rc tag title marker
+  while :; do
+    rc=0
+    out="$(build_sprint_rows "$sid" \
+        | fzf --ansi --delimiter='\t' --with-nth=3 --expect=ctrl-r \
+              --prompt="${sname}> " --header="pick a ticket in ${sname} · ^r refetch · esc to go back")" || rc=$?
+    [ "$rc" = 130 ] && return 0
+    key="$(sed -n 1p <<<"$out")"; trow="$(sed -n 2p <<<"$out")"
+    if [ "$key" = "ctrl-r" ]; then refetch_tickets "$sid"; continue; fi
+    [ -n "$trow" ] || return 0
+    tag="$(cut -f2 <<<"$trow")"; title="$(cut -f4 <<<"$trow")"
+    [ -n "$tag" ] || return 0
+    case "$sstate" in
+      active) marker="sprint" ;;
+      all)    marker="board" ;;
+      *)      marker="other sprint" ;;
+    esac
+    printf '%s\t%s\t%s\n' "$tag" "${title:-$tag}" "$marker"
+    return 0
+  done
+}
+
+# Pick a board from all scrum boards in Jira. Echoes ID<TAB>NAME, or nothing on
+# esc/cancel. ^r refetches the (cached) board list and re-renders.
+pick_board() {
+  local brow key out rc
+  while :; do
+    rc=0
+    out="$("$TT_TICKETS" --boards 2>/dev/null \
+        | awk -F'\t' 'NF>=2 { printf "%s\t%s\t%s\n", $1, $2, $2 }' \
+        | fzf --ansi --delimiter='\t' --with-nth=3 --expect=ctrl-r \
+              --prompt='board> ' --header='pick a board · ^r refetch · esc to go back')" || rc=$?
+    [ "$rc" = 130 ] && return 0
+    key="$(sed -n 1p <<<"$out")"; brow="$(sed -n 2p <<<"$out")"
+    if [ "$key" = "ctrl-r" ]; then "$TT_TICKETS" --boards -r >/dev/null 2>&1 || true; continue; fi
+    [ -n "$brow" ] || return 0
+    printf '%s\t%s\n' "$(cut -f1 <<<"$brow")" "$(cut -f2 <<<"$brow")"
+    return 0
+  done
+}
+
+# Two-stage picker (^s sprint browse): choose a sprint on the default board,
+# then a ticket. Echoes KEY<TAB>TITLE<TAB>MARKER on selection; nothing on cancel.
+pick_sprint_ticket() {
+  local srow
+  srow="$(pick_sprint "")" || return 0
+  [ -n "$srow" ] || return 0
+  pick_ticket "$(cut -f1 <<<"$srow")" "$(cut -f2 <<<"$srow")" "$(cut -f3 <<<"$srow")"
+}
+
+# Board browse (^b inside the browser): pick a board -> its sprints (active
+# first) -> a ticket. Echoes a selection line, or nothing on esc/cancel.
+browse_boards() {
+  local brow srow
+  brow="$(pick_board)" || return 0
+  [ -n "$brow" ] || return 0
+  srow="$(pick_sprint "$(cut -f1 <<<"$brow")")" || return 0
+  [ -n "$srow" ] || return 0
+  pick_ticket "$(cut -f1 <<<"$srow")" "$(cut -f2 <<<"$srow")" "$(cut -f3 <<<"$srow")"
+}
+
+# Sprint browse (^s inside the browser): pick a sprint on the default board,
+# then a ticket. Echoes a selection line, or nothing on esc/cancel.
+browse_sprints() {
+  pick_sprint_ticket
+}
+
+# Remember and start tracking a picked selection (KEY<TAB>TITLE<TAB>MARKER).
+track_selection() {
+  local sel="$1" tag title marker
   [ -n "$sel" ] || return 0
   tag="$(cut -f1 <<<"$sel")"; title="$(cut -f2 <<<"$sel")"; marker="$(cut -f3 <<<"$sel")"
-  add_custom "$tag" "$title" "$marker"
+  [ -n "$tag" ] || return 0
+  add_custom "$tag" "${title:-$tag}" "$marker"
   start_or_switch "$tag"
+}
+
+# Navigate the browser and return a picked ticket. Lands on the default board's
+# active sprint; enter picks the highlighted ticket, ^s browses that board's
+# other sprints, ^b browses other boards (board -> sprint -> ticket), ^r refetches
+# the active-sprint list. Echoes a picked KEY<TAB>TITLE<TAB>MARKER, or nothing on
+# esc/back. Shared by ^b (tracks the pick) and ^l (links a task to the pick).
+browse_pick() {
+  local line asid aname out rc key trow sel tag title
+  while :; do
+    line="$(active_sprint "")"
+    asid="$(cut -f1 <<<"$line")"; aname="$(cut -f2 <<<"$line")"
+    if [ -z "$asid" ]; then
+      # No active sprint on the default board — go straight to sprint browse.
+      browse_sprints
+      return 0
+    fi
+    rc=0
+    out="$(build_sprint_rows "$asid" | fzf \
+        --ansi --delimiter='\t' --with-nth=3 --expect=ctrl-s,ctrl-b,ctrl-r \
+        --prompt="${aname}> " \
+        --header="${aname} · active sprint
+enter select · ^s sprints · ^b boards · ^r refetch · esc back")" || rc=$?
+    [ "$rc" = 130 ] && return 0     # esc / ctrl-c leaves the browser
+    key="$(sed -n 1p <<<"$out")"
+    trow="$(sed -n 2p <<<"$out")"
+    sel=""
+    case "$key" in
+      ctrl-r) ttt "" --sprints -r >/dev/null 2>&1 || true; refetch_tickets "$asid"; continue ;;
+      ctrl-s) sel="$(browse_sprints)" ;;
+      ctrl-b) sel="$(browse_boards)" ;;
+      *)  if [ -n "$trow" ]; then
+            tag="$(cut -f2 <<<"$trow")"; title="$(cut -f4 <<<"$trow")"
+            [ -n "$tag" ] && sel="$(printf '%s\t%s\t%s' "$tag" "${title:-$tag}" "sprint")"
+          fi ;;
+    esac
+    if [ -n "$sel" ]; then printf '%s\n' "$sel"; return 0; fi
+    # Sub-picker backed out (or empty accept) — loop back to the active sprint.
+  done
+}
+
+# ctrl-b: browse (active sprint -> ^s sprints / ^b boards) and start tracking the
+# chosen ticket. The pick is remembered so it stays in the main view.
+do_browse() {
+  local sel; sel="$(browse_pick)"
+  [ -n "$sel" ] && track_selection "$sel"
 }
 
 # ctrl-l: link a task's most-recent interval to a Jira ticket. Retags just that
 # one interval (free-text tag -> the picked key) so its tracked time becomes
 # publishable against the ticket; older sessions under the same tag are left as
 # they are. With no OLD it targets the task in the header (the one you're
-# tracking, or the last one) — that's what ^l does. `tt link TAG` targets a
-# named task; with OLD KEY TITLE MARKER the picker is skipped (tests). Never
-# stops tracking.
+# tracking, or the last one) — that's what ^l does. The target ticket is chosen
+# with the full browser (active sprint, ^s sprints, ^b boards). `tt link TAG`
+# targets a named task; with OLD KEY TITLE MARKER the picker is skipped (tests).
+# Never stops tracking.
 do_associate() {
   local old="$1"; shift || true
   local newkey="${1:-}" title="${2:-}" marker="${3:-}"
@@ -344,7 +574,7 @@ do_associate() {
   fi
   [ -n "$old" ] || { echo "nothing to link"; return 0; }
   if [ -z "$newkey" ]; then
-    local sel; sel="$(pick_sprint_ticket)" || return 0
+    local sel; sel="$(browse_pick)"
     [ -n "$sel" ] || return 0
     newkey="$(cut -f1 <<<"$sel")"; title="$(cut -f2 <<<"$sel")"; marker="$(cut -f3 <<<"$sel")"
   fi
@@ -374,18 +604,18 @@ picker_header() {
       else state="■ stopped · $(display_label "$last")"; fi
     else state="not tracking"; fi
   fi
-  printf '%s\nenter start/switch · ^b browse · ^l link to ticket · ^f finish · ^s pause/resume · ^r refetch · ^x remove' "$state"
+  printf '%s\nenter start/switch · ^b browse · ^l link · ^f finish · ^s start/stop · ^t today · ^x remove' "$state"
 }
 
 main() {
   # Start each picker view clean. fzf restores the pre-fzf screen on exit, so
   # without this the note/tracking output from the previous action (before a
-  # ctrl-b/ctrl-r/ctrl-x re-exec) piles up and reads like a redundant prompt.
+  # ctrl-b/ctrl-x re-exec) piles up and reads like a redundant prompt.
   [ -t 1 ] && clear 2>/dev/null || true
   local out rc=0
   out="$(build_rows | fzf \
       --ansi --delimiter='\t' --with-nth=3 \
-      --print-query --expect=ctrl-b,ctrl-l,ctrl-f,ctrl-s,ctrl-r,ctrl-x \
+      --print-query --expect=ctrl-b,ctrl-l,ctrl-f,ctrl-s,ctrl-t,ctrl-x \
       --prompt='tt> ' --header="$(picker_header)")" || rc=$?
 
   [ "$rc" = "130" ] && exit 0   # Esc / Ctrl-C
@@ -399,13 +629,19 @@ main() {
   # Every action loops back into the picker; only Esc/Ctrl-C (rc 130, above)
   # closes it. The action's own output is wiped by the clear at the top of main.
   case "$key" in
-    ctrl-b) do_browse ;;    # browse sprints -> pick a ticket
+    ctrl-b) do_browse ;;    # browse active sprint / sprints / boards -> track a ticket
     ctrl-l) do_associate "" ;;   # link the current/last task -> a Jira ticket
     ctrl-f) do_stop ;;      # finish (stop + note)
     ctrl-s) do_toggle ;;    # pause / resume
-    ctrl-r)                 # refetch the browse caches (sprint list + tickets)
-      "$TT_TICKETS" -r >/dev/null 2>&1 || true
-      "$TT_TICKETS" --sprints -r >/dev/null 2>&1 || true ;;
+    ctrl-t)                 # today's overview; pause so it can be read
+      do_today
+      printf '\n(enter/esc to return)' >&2
+      # Return on enter (empty read) or esc ($'\e'); ignore other keys so a
+      # stray keypress doesn't dismiss the overview mid-read.
+      while IFS= read -rsn1 _k </dev/tty; do
+        [ -z "$_k" ] && break            # enter
+        [ "$_k" = $'\e' ] && break       # esc
+      done ;;
     ctrl-x)                 # forget the selected entry (drops it from recents)
       if [ -n "$tag" ]; then remove_custom "$tag"; fi ;;
     *)
@@ -423,10 +659,11 @@ case "${1:-}" in
   browse)          do_browse ;;
   link|associate)  shift; do_associate "$@" ;;
   status)          do_status ;;
+  today|day)       do_today ;;
   start)           shift; start_or_switch "${1:-}" ;;
   add|adhoc)       shift; add_entry "$@" ;;
   ""|pick)         main ;;
   rows)            build_rows ;;
-  -h|--help)       sed -n '2,40p' "$0" ;;
+  -h|--help)       sed -n '2,44p' "$0" ;;
   *)               echo "tt: unknown command: $1" >&2; exit 2 ;;
 esac

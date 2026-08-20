@@ -35,17 +35,23 @@ refresh=0
 issue=""
 list_sprints=0
 sprint_id=""
+list_boards=0
+board_issues=0
 
 usage() {
   cat >&2 <<EOF
 usage: tt-tickets [-r|--refresh] [--board KEY] [--issue KEY]
-                  [--sprints] [--sprint ID]
+                  [--sprints] [--sprint ID] [--boards]
   Prints active-sprint tickets as TSV: KEY<TAB>TYPE<TAB>STATUS<TAB>SUMMARY
   -r, --refresh   force a refetch, ignoring the cache
   --board KEY     override the board/project key (default: $JIRA_BOARD)
   --issue KEY     print a single issue (no cache); used for off-board titles
   --sprints       list active+future sprints as TSV: ID<TAB>STATE<TAB>NAME
-  --sprint ID     print the issues in sprint ID (no cache), same cols as above
+                  (of board JIRA_BOARD_ID, default $JIRA_BOARD_ID)
+  --sprint ID     print the issues in sprint ID (cached), same cols as above
+  --board-issues  print all not-done issues on board JIRA_BOARD_ID (cached),
+                  same cols (backlog + sprints; for the "all tickets" browse entry)
+  --boards        list scrum boards as TSV: ID<TAB>NAME (for board browsing)
 EOF
 }
 
@@ -56,6 +62,8 @@ while [ $# -gt 0 ]; do
     --issue)      shift; issue="${1:?--issue needs a key}" ;;
     --sprints)    list_sprints=1 ;;
     --sprint)     shift; sprint_id="${1:?--sprint needs a sprint id}" ;;
+    --board-issues) board_issues=1 ;;
+    --boards)     list_boards=1 ;;
     -h|--help)    usage; exit 0 ;;
     *)            echo "tt-tickets: unknown argument: $1" >&2; usage; exit 2 ;;
   esac
@@ -104,6 +112,10 @@ parse_sprints() {
   "$JQ" -r '.values[]? | [(.id|tostring), .state, .name] | @tsv'
 }
 
+parse_boards() {
+  "$JQ" -r '.values[]? | [(.id|tostring), .name] | @tsv'
+}
+
 no_token_msg="no Jira token in Keychain (service '$JIRA_TOKEN_SERVICE'). Set one with:
     security add-generic-password -a \"\$USER\" -s $JIRA_TOKEN_SERVICE -w
   then paste your token from https://id.atlassian.com/manage-profile/security/api-tokens"
@@ -146,16 +158,51 @@ if [ -n "$issue" ]; then
   exit 0
 fi
 
-# --- issues in a specific sprint: never cached (you pick, you fetch) ---
+# --- issues in a specific sprint: cached per sprint id ---
 if [ -n "$sprint_id" ]; then
+  CACHE_FILE="$CACHE_DIR/sprint-${sprint_id}.tsv"
+  if [ "$refresh" -eq 0 ] && cache_fresh "$CACHE_FILE"; then
+    cat "$CACHE_FILE"; exit 0
+  fi
   jira_get "/rest/agile/1.0/sprint/${sprint_id}/issue" \
     --data-urlencode 'fields=summary,status,issuetype' \
     --data-urlencode 'maxResults=100'
   case "$JIRA_HTTP_CODE" in
-    200)     printf '%s' "$JIRA_BODY" | parse_rows ;;
+    200)     : ;;
     NOTOKEN) die "$no_token_msg" ;;
-    *)       die "Jira returned HTTP $JIRA_HTTP_CODE for sprint $sprint_id" ;;
+    401|403) serve_stale_or_die "$CACHE_FILE" "Jira auth failed (HTTP $JIRA_HTTP_CODE) — check email/token" ;;
+    "")      serve_stale_or_die "$CACHE_FILE" "could not reach Jira" ;;
+    *)       serve_stale_or_die "$CACHE_FILE" "Jira returned HTTP $JIRA_HTTP_CODE for sprint $sprint_id" ;;
   esac
+  rows="$(printf '%s' "$JIRA_BODY" | parse_rows)" || serve_stale_or_die "$CACHE_FILE" "could not parse sprint $sprint_id"
+  printf '%s\n' "$rows" | write_cache "$CACHE_FILE"
+  cat "$CACHE_FILE"
+  exit 0
+fi
+
+# --- all not-done issues on a board (backlog + sprints): cached per board. The
+# board endpoint returns issues in rank order, which is mostly closed tickets,
+# so filter to statusCategory != Done (language-independent) to spend the page
+# on live work; maxResults=500 fits any board we have without paginating. ---
+if [ "$board_issues" -eq 1 ]; then
+  CACHE_FILE="$CACHE_DIR/board-issues-${JIRA_BOARD_ID}.tsv"
+  if [ "$refresh" -eq 0 ] && cache_fresh "$CACHE_FILE"; then
+    cat "$CACHE_FILE"; exit 0
+  fi
+  jira_get "/rest/agile/1.0/board/${JIRA_BOARD_ID}/issue" \
+    --data-urlencode 'fields=summary,status,issuetype' \
+    --data-urlencode 'jql=statusCategory != Done' \
+    --data-urlencode 'maxResults=500'
+  case "$JIRA_HTTP_CODE" in
+    200)     : ;;
+    NOTOKEN) die "$no_token_msg" ;;
+    401|403) serve_stale_or_die "$CACHE_FILE" "Jira auth failed (HTTP $JIRA_HTTP_CODE) — check email/token" ;;
+    "")      serve_stale_or_die "$CACHE_FILE" "could not reach Jira" ;;
+    *)       serve_stale_or_die "$CACHE_FILE" "Jira returned HTTP $JIRA_HTTP_CODE for board ${JIRA_BOARD_ID} issues" ;;
+  esac
+  rows="$(printf '%s' "$JIRA_BODY" | parse_rows)" || serve_stale_or_die "$CACHE_FILE" "could not parse board ${JIRA_BOARD_ID} issues"
+  printf '%s\n' "$rows" | write_cache "$CACHE_FILE"
+  cat "$CACHE_FILE"
   exit 0
 fi
 
@@ -176,6 +223,29 @@ if [ "$list_sprints" -eq 1 ]; then
     *)       serve_stale_or_die "$CACHE_FILE" "Jira returned HTTP $JIRA_HTTP_CODE" ;;
   esac
   rows="$(printf '%s' "$JIRA_BODY" | parse_sprints)" || serve_stale_or_die "$CACHE_FILE" "could not parse sprints"
+  printf '%s\n' "$rows" | write_cache "$CACHE_FILE"
+  cat "$CACHE_FILE"
+  exit 0
+fi
+
+# --- board list for browsing (scrum boards, which are the ones with sprints):
+# cached. maxResults=100 is well above our board count; there is no pagination. ---
+if [ "$list_boards" -eq 1 ]; then
+  CACHE_FILE="$CACHE_DIR/boards.tsv"
+  if [ "$refresh" -eq 0 ] && cache_fresh "$CACHE_FILE"; then
+    cat "$CACHE_FILE"; exit 0
+  fi
+  jira_get "/rest/agile/1.0/board" \
+    --data-urlencode 'type=scrum' \
+    --data-urlencode 'maxResults=100'
+  case "$JIRA_HTTP_CODE" in
+    200)     : ;;
+    NOTOKEN) die "$no_token_msg" ;;
+    401|403) serve_stale_or_die "$CACHE_FILE" "Jira auth failed (HTTP $JIRA_HTTP_CODE) — check email/token" ;;
+    "")      serve_stale_or_die "$CACHE_FILE" "could not reach Jira" ;;
+    *)       serve_stale_or_die "$CACHE_FILE" "Jira returned HTTP $JIRA_HTTP_CODE" ;;
+  esac
+  rows="$(printf '%s' "$JIRA_BODY" | parse_boards)" || serve_stale_or_die "$CACHE_FILE" "could not parse boards"
   printf '%s\n' "$rows" | write_cache "$CACHE_FILE"
   cat "$CACHE_FILE"
   exit 0
