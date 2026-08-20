@@ -1,0 +1,65 @@
+#!/bin/sh
+# Stop-hook wrapper around claude-notify.
+#
+# The Stop hook fires at the end of *every* main-agent turn, including when the
+# agent ends its turn merely to wait for a background agent/task it just
+# launched (run_in_background). The Stop payload has no field distinguishing
+# that from a genuine finish, so a plain notify hook fires a false
+# "Task finished" while work is still running in the background.
+#
+# This wrapper reads the Stop hook JSON on stdin, scans the session transcript,
+# and suppresses the notification when any background task was launched but has
+# not yet reported completion. Otherwise it forwards to claude-notify (which
+# still honours the global mute flag). Any uncertainty -> notify (old behaviour).
+#
+# Wired from the Stop hook in ~/.claude/settings.json.
+
+input=$(cat)
+
+transcript=$(printf '%s' "$input" | jq -r '.transcript_path // empty' 2>/dev/null)
+
+if command -v jq >/dev/null 2>&1 && [ -n "$transcript" ] && [ -r "$transcript" ]; then
+	# Emit one ordered token per transcript entry and reduce: a genuine launch
+	# ("L <id>") adds an id, its completion task-notification ("D <id>") removes
+	# it. Any id still outstanding at Stop time means background work is ongoing.
+	#
+	# Only background AGENTS are tracked, not background Bash. Agents always run
+	# to completion and report back, so a pending id is always a transient
+	# waiting-for-agent stop. A background Bash left running on purpose (dev
+	# server, tail -f, ...) never completes and would otherwise suppress every
+	# notification for the rest of the session.
+	#
+	# Anchors matter: launches are matched only at the START of a tool_result's
+	# text (the harness acknowledgement) and completions only in a user STRING
+	# beginning with <task-notification>. This ignores unrelated text that merely
+	# mentions these phrases (e.g. command output that greps for them).
+	pending=$(jq -r '
+		# genuine background agent launches: tool_result acknowledgements
+		( if (.message.content? | type) == "array" then
+		    ( .message.content[]
+		      | select(.type == "tool_result")
+		      | (.content | if type == "array" then (map(.text? // "") | join(""))
+		                    elif type == "string" then .
+		                    else "" end) as $r
+		      | ($r | capture("^Async agent launched successfully\\.\\nagentId: (?<id>[A-Za-z0-9]+)")? | "L " + .id) )
+		  else empty end ),
+		# completions: injected <task-notification> user messages
+		( if (.type == "user") and ((.message.content? | type) == "string")
+		       and (.message.content | startswith("<task-notification>")) then
+		    ( .message.content
+		      | [ match("<task-id>([A-Za-z0-9]+)</task-id>"; "g") ] | .[]
+		      | "D " + .captures[0].string )
+		  else empty end )
+	' "$transcript" 2>/dev/null | awk '
+		$1 == "L" { p[$2] = 1 }
+		$1 == "D" { delete p[$2] }
+		END { n = 0; for (k in p) n++; print n }
+	')
+
+	# Background task still running -> stay quiet, a real Stop will follow.
+	if [ "${pending:-0}" -gt 0 ] 2>/dev/null; then
+		exit 0
+	fi
+fi
+
+exec "$(dirname "$0")/claude-notify" "$@"
