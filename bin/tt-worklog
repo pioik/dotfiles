@@ -199,7 +199,7 @@ do_push() {
   load_pending
   if [ "${#rows[@]}" -eq 0 ]; then echo "nothing to publish"; return 0; fi
 
-  local line start key secs starts note seconds started body ans wid
+  local line start key secs starts note seconds started body ans wid failed=0
   for line in "${rows[@]}"; do
     IFS=$'\t' read -r start key secs starts note <<<"$line"
     seconds="$secs"; (( seconds < MIN_SECONDS )) && seconds="$MIN_SECONDS"
@@ -231,10 +231,14 @@ do_push() {
         ;;
       NOTOKEN) die "$no_token_msg" ;;
       401|403) die "Jira auth failed (HTTP $JIRA_HTTP_CODE) — check email/token" ;;
-      "")      echo "tt-worklog: could not reach Jira; $key left pending" >&2 ;;
-      *)       echo "tt-worklog: Jira returned HTTP $JIRA_HTTP_CODE for $key; left pending" >&2 ;;
+      "")      echo "tt-worklog: could not reach Jira; $key left pending" >&2; failed=1 ;;
+      *)       echo "tt-worklog: Jira returned HTTP $JIRA_HTTP_CODE for $key; left pending" >&2; failed=1 ;;
     esac
   done
+  # Non-zero exit so callers (tt's auto-publish) can tell a session was left
+  # pending. Auth/token errors already exited via die; this covers the
+  # network-down and unexpected-HTTP cases, which otherwise looked like success.
+  [ "$failed" -eq 0 ] || return 1
 }
 
 case "$cmd" in

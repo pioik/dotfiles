@@ -80,6 +80,12 @@ KEY_RE='^[A-Z][A-Z0-9]*-[0-9]+$'
 # to the last RECENT_MAX of them that were touched within RECENT_DAYS days.
 RECENT_MAX="${TT_RECENT_MAX:-15}"
 RECENT_DAYS="${TT_RECENT_DAYS:-21}"
+# Set to 1 while the interactive picker (main) is running. maybe_publish reads it
+# to decide whether to pause on a publish failure: the picker clears the screen
+# on its next re-exec, so a failed publish's error must be held until the user
+# acknowledges it. The CLI paths (tt stop/finish) leave it 0 and just let the
+# message stay on screen.
+picker_active=0
 
 # ANSI styling for the overview views. Empty when stdout isn't a terminal so
 # `tt today` / `tt week` stay plain when piped, captured, or tested.
@@ -254,7 +260,18 @@ remove_custom() {
 # confirmation, so this is a quiet no-op for free-text tasks. Never fatal.
 maybe_publish() {
   [ "$TT_WORKLOG_AUTO" = "1" ] || return 0
-  "$TT_WORKLOG" push --last || true
+  if "$TT_WORKLOG" push --last; then return 0; fi
+  # Publishing failed (bad/expired token, no network, or a Jira error) —
+  # tt-worklog already printed why. The time is safe in timewarrior and stays
+  # pending, but in the picker the next re-exec clears the screen and would wipe
+  # the message, so hold it on screen until the user acknowledges.
+  echo "tt: could not publish to Jira — time saved locally, still pending" >&2
+  if [ "$picker_active" = "1" ]; then
+    printf 'press any key to continue… ' >&2
+    read -rsn1 </dev/tty 2>/dev/null || true
+    echo >&2
+  fi
+  return 0
 }
 
 # start_or_switch KEY: switch = note the current interval, stop, start KEY.
@@ -805,6 +822,7 @@ main() {
   # without this the note/tracking output from the previous action (before a
   # ctrl-b/ctrl-x re-exec) piles up and reads like a redundant prompt.
   [ -t 1 ] && clear 2>/dev/null || true
+  picker_active=1   # let maybe_publish hold a failure on screen before re-exec
   local out rc=0
   out="$(build_rows | fzf \
       --ansi --delimiter='\t' --with-nth=3 \
