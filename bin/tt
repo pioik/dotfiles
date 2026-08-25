@@ -24,13 +24,15 @@
 #   tt resume          continue the most recent interval (same tag)
 #   tt status          print current ticket/task + elapsed
 #   tt today           per-ticket rollup of everything tracked today, + total
+#   tt week            per-day (Mon–Fri) + per-ticket rollup for this week
+#   tt dashboard [V]    interactive overview; toggle today/week (V = start view)
 #   tt start KEY       start/switch to KEY
 #   tt add TEXT...     start (and remember) a ticket key or free-text task
 #   tt link [TAG]      relate a task's most-recent interval to a Jira ticket
 #
 # Picker keys:
 #   enter start/switch · ^b browse · ^l link · ^f finish · ^s start/stop
-#   ^t today · ^x remove   (^p left to fzf for prev-item nav)
+#   ^d dashboard · ^x remove   (^p left to fzf for prev-item nav)
 # ^r refetch lives in the browse views (^b), where the cached board/sprint
 # lists are shown; the main view is built from local data and needs no refetch.
 #
@@ -79,6 +81,15 @@ KEY_RE='^[A-Z][A-Z0-9]*-[0-9]+$'
 RECENT_MAX="${TT_RECENT_MAX:-15}"
 RECENT_DAYS="${TT_RECENT_DAYS:-21}"
 
+# ANSI styling for the overview views. Empty when stdout isn't a terminal so
+# `tt today` / `tt week` stay plain when piped, captured, or tested.
+if [ -t 1 ]; then
+  C_RESET=$'\033[0m'; C_BOLD=$'\033[1m'; C_DIM=$'\033[2m'
+  C_BAR=$'\033[38;5;39m'; C_RUN=$'\033[38;5;42m'; C_ACCENT=$'\033[38;5;245m'
+else
+  C_RESET=''; C_BOLD=''; C_DIM=''; C_BAR=''; C_RUN=''; C_ACCENT=''
+fi
+
 # ---- small helpers ---------------------------------------------------------
 
 trunc() { local s="$1" n="$2"; if [ "${#s}" -gt "$n" ]; then printf '%s…' "${s:0:n-1}"; else printf '%s' "$s"; fi; }
@@ -90,6 +101,18 @@ secs_human() {
   if   (( s < 60 ));   then printf '%ds' "$s"
   elif (( s < 3600 )); then printf '%dm' $(( s / 60 ))
   else printf '%dh%02dm' $(( s / 3600 )) $(( (s % 3600) / 60 )); fi
+}
+
+# bar VALUE MAX WIDTH -> a unicode bar of WIDTH cells (e.g. "██████░░░░"),
+# filled proportionally to VALUE/MAX. MAX<=0 renders an empty bar.
+bar() {
+  local val="$1" max="$2" width="$3" filled=0 i out=''
+  if (( max > 0 )); then filled=$(( (val * width + max / 2) / max )); fi
+  (( filled > width )) && filled=$width
+  (( filled < 0 )) && filled=0
+  for (( i = 0; i < filled; i++ )); do out+='█'; done
+  for (( i = filled; i < width; i++ )); do out+='░'; done
+  printf '%s' "$out"
 }
 
 # Last tracking action, so the header shows "stopped" after a finish and
@@ -322,48 +345,166 @@ do_status() {
   else echo "not tracking"; fi
 }
 
-# ---- day overview ----------------------------------------------------------
+# ---- overview (dashboard) --------------------------------------------------
 
-# tt today: a per-tag rollup of everything tracked in the local day, summed and
-# ordered by time spent, including the currently-running interval. Pure time
-# report — duration, what it was, and any notes you left. Intervals that began
-# before midnight are clamped to the start of the day so the total is the day's.
-do_today() {
-  local now day_start rows total=0
+RULE='────────────────────────────────────────'
+
+# Print one "duration · bar · label" row of the rollup, plus any notes beneath
+# it. Args: SECS MAXSECS BARWIDTH ACTIVE TAG NOTES. The running entry is bolded
+# with a ▶ and a highlight-coloured bar; everything else uses the plain bar hue.
+rollup_row() {
+  local secs="$1" maxsecs="$2" width="$3" active="$4" tag="$5" notes="$6" b
+  b="$(bar "$secs" "$maxsecs" "$width")"
+  if [ "$active" = "1" ]; then
+    printf '  %s%7s%s  %s%s%s  %s%s ▶%s\n' \
+      "$C_BOLD" "$(secs_human "$secs")" "$C_RESET" \
+      "$C_RUN" "$b" "$C_RESET" "$C_BOLD" "$(display_label "$tag")" "$C_RESET"
+  else
+    printf '  %7s  %s%s%s  %s\n' \
+      "$(secs_human "$secs")" "$C_BAR" "$b" "$C_RESET" "$(display_label "$tag")"
+  fi
+  # An `if` (not `&&`) so an empty note leaves rollup_row's exit status at 0 —
+  # as the last command in the render loop body under `set -e`, a 1 here would
+  # abort the whole script (blank total in `tt today`, popup slams shut in ^d).
+  if [ -n "$notes" ]; then printf '            %s%s%s\n' "$C_DIM" "$notes" "$C_RESET"; fi
+}
+
+# The per-tag rollup jq: intervals -> tag/secs/active/notes rows, most time
+# first. Reused by today and week; the caller passes the clamp bounds.
+#   secs = time inside [$from,$to) (empty $from/$to = no clamp on that side).
+_rollup_jq='
+  def secs(s;e): (e|strptime("%Y%m%dT%H%M%SZ")|mktime)
+                - (s|strptime("%Y%m%dT%H%M%SZ")|mktime);
+  map({tag:(.tags[0] // "(untagged)"),
+       secs: secs((if $from != "" and .start < $from then $from else .start end);
+                  (if $to   != "" and (.end // $now) > $to then $to else (.end // $now) end)),
+       active: (.end == null),
+       note: (.annotation // "")})
+  | map(select(.secs > 0))
+  | group_by(.tag)
+  | map({tag: .[0].tag,
+         secs: (map(.secs) | add),
+         active: (map(.active) | any),
+         notes: (map(.note) | map(select(. != "")) | unique | join("; "))})
+  | sort_by(.secs) | reverse
+  | .[] | [.tag, (.secs|tostring), (if .active then "1" else "0" end), .notes] | @tsv'
+
+# render_today: a per-tag rollup of everything tracked in the local day, summed
+# and ordered by time spent, including the currently-running interval. Intervals
+# that began before midnight are clamped to the start of the day.
+render_today() {
+  local now day_start rows total=0 maxsecs=0
   now="$(date -u +%Y%m%dT%H%M%SZ)"
   day_start="$(date -u -r "$(date -v0H -v0M -v0S +%s)" +%Y%m%dT%H%M%SZ 2>/dev/null || echo '')"
   rows="$(timew export today 2>/dev/null | "$JQ" -r \
-      --arg now "$now" --arg day "$day_start" '
-      def secs(s;e): (e|strptime("%Y%m%dT%H%M%SZ")|mktime)
-                    - (s|strptime("%Y%m%dT%H%M%SZ")|mktime);
-      map({tag:(.tags[0] // "(untagged)"),
-           secs: secs((if $day != "" and .start < $day then $day else .start end); (.end // $now)),
-           active: (.end == null),
-           note: (.annotation // "")})
-      | group_by(.tag)
-      | map({tag: .[0].tag,
-             secs: (map(.secs) | add),
-             active: (map(.active) | any),
-             notes: (map(.note) | map(select(. != "")) | unique | join("; "))})
-      | sort_by(.secs) | reverse
-      | .[] | [.tag, (.secs|tostring), (if .active then "1" else "0" end), .notes] | @tsv
-  ')"
+      --arg now "$now" --arg from "$day_start" --arg to "" "$_rollup_jq")"
 
-  printf 'Today · %s\n\n' "$(date +'%a %Y-%m-%d')"
-  if [ -z "$rows" ]; then echo "  nothing tracked today"; return 0; fi
+  printf '%s Today%s %s· %s%s\n\n' "$C_BOLD" "$C_RESET" "$C_DIM" "$(date +'%a %Y-%m-%d')" "$C_RESET"
+  if [ -z "$rows" ]; then printf '  %snothing tracked today%s\n' "$C_DIM" "$C_RESET"; return 0; fi
 
-  local tag secs active notes flag
+  local tag secs active notes
   while IFS=$'\t' read -r tag secs active notes; do
     [ -n "$tag" ] || continue
-    total=$(( total + secs ))
-    flag=""; [ "$active" = "1" ] && flag=" ▶"
-    printf '  %-7s  %s%s\n' "$(secs_human "$secs")" "$(display_label "$tag")" "$flag"
-    [ -n "$notes" ] && printf '           %s\n' "$notes"
+    total=$(( total + secs )); (( secs > maxsecs )) && maxsecs=$secs
+  done <<< "$rows"
+  while IFS=$'\t' read -r tag secs active notes; do
+    [ -n "$tag" ] || continue
+    rollup_row "$secs" "$maxsecs" 8 "$active" "$tag" "$notes"
   done <<< "$rows"
 
-  printf '  %s\n' "-----------------------------------"
-  printf '  %-7s  total\n' "$(secs_human "$total")"
-  if is_active; then printf '  (includes ▶ %s still running)\n' "$(display_label "$(current_tag)")"; fi
+  printf '  %s%s%s\n' "$C_DIM" "$RULE" "$C_RESET"
+  printf '  %s%7s%s  %stotal%s\n' "$C_BOLD" "$(secs_human "$total")" "$C_RESET" "$C_DIM" "$C_RESET"
+  if is_active; then
+    printf '  %s(includes ▶ %s still running)%s\n' "$C_DIM" "$(display_label "$(current_tag)")" "$C_RESET"
+  fi
+}
+
+# render_week: the current work week (Mon–Fri). A per-day bar block on top
+# (each weekday's total, bars scaled to the busiest day) then a per-ticket
+# rollup over the whole week. The week starts at Monday 00:00 local; day and
+# week bounds are computed with `date -v-mon` so DST shifts stay correct.
+render_week() {
+  local now i
+  now="$(date -u +%Y%m%dT%H%M%SZ)"
+  local -a isob=()                 # Mon..Sat 00:00 as basic-ISO UTC (6 bounds)
+  for i in 0 1 2 3 4 5; do
+    isob+=("$(date -u -r "$(date -v-mon -v+"${i}"d -v0H -v0M -v0S +%s)" +%Y%m%dT%H%M%SZ)")
+  done
+  local boundsJson data
+  boundsJson="$(printf '%s\n' "${isob[@]}" | "$JQ" -R . | "$JQ" -s -c .)"
+  data="$(timew export week 2>/dev/null)"
+
+  printf '%s Week%s %s· %s – %s%s\n\n' "$C_BOLD" "$C_RESET" "$C_DIM" \
+    "$(date -v-mon +'%a %m-%d')" "$(date -v-mon -v+4d +'%a %m-%d')" "$C_RESET"
+
+  # Per-day totals: seconds of each interval overlapping day [b[d], b[d+1]).
+  local daily
+  daily="$(printf '%s' "$data" | "$JQ" -r --argjson b "$boundsJson" --arg now "$now" '
+      def p(x): x|strptime("%Y%m%dT%H%M%SZ")|mktime;
+      def ov(is;ie;bs;be): (([p(ie),p(be)]|min) - ([p(is),p(bs)]|max)) | if . < 0 then 0 else . end;
+      [ range(0;5) as $d | ([ .[] | ov(.start; (.end // $now); $b[$d]; $b[$d+1]) ] | add // 0) ]
+      | .[] | tostring' 2>/dev/null || true)"
+  local -a dsecs=()
+  while IFS= read -r line; do [ -n "$line" ] && dsecs+=("$line"); done <<< "$daily"
+  local -a dnames=(Mon Tue Wed Thu Fri)
+  local maxday=0 s idx
+  for s in "${dsecs[@]}"; do (( s > maxday )) && maxday=$s; done
+  for idx in 0 1 2 3 4; do
+    s="${dsecs[$idx]:-0}"
+    printf '  %s%s%s  %s%s%s  %s%7s%s\n' \
+      "$C_ACCENT" "${dnames[$idx]}" "$C_RESET" \
+      "$C_BAR" "$(bar "$s" "$maxday" 12)" "$C_RESET" \
+      "$C_DIM" "$(secs_human "$s")" "$C_RESET"
+  done
+  printf '\n'
+
+  # Per-ticket rollup over the whole week [b[0], b[5]).
+  local rows
+  rows="$(printf '%s' "$data" | "$JQ" -r \
+      --arg now "$now" --arg from "${isob[0]}" --arg to "${isob[5]}" "$_rollup_jq")"
+  if [ -z "$rows" ]; then printf '  %snothing tracked this week%s\n' "$C_DIM" "$C_RESET"; return 0; fi
+
+  printf '  %sBy ticket%s\n' "$C_DIM" "$C_RESET"
+  local tag secs active notes total=0 maxsecs=0
+  while IFS=$'\t' read -r tag secs active notes; do
+    [ -n "$tag" ] || continue
+    total=$(( total + secs )); (( secs > maxsecs )) && maxsecs=$secs
+  done <<< "$rows"
+  while IFS=$'\t' read -r tag secs active notes; do
+    [ -n "$tag" ] || continue
+    rollup_row "$secs" "$maxsecs" 7 "$active" "$tag" "$notes"
+  done <<< "$rows"
+
+  printf '  %s%s%s\n' "$C_DIM" "$RULE" "$C_RESET"
+  printf '  %s%7s%s  %stotal%s\n' "$C_BOLD" "$(secs_human "$total")" "$C_RESET" "$C_DIM" "$C_RESET"
+}
+
+do_today() { render_today; }
+do_week()  { render_week; }
+
+# Interactive overview (^d). Render one view and let the reader switch in place:
+# t = today, w = week, tab = toggle, enter/esc = back to the picker. Arrow-key
+# escape sequences are drained so they don't read as a bare esc and exit.
+do_dashboard() {
+  local view="${1:-today}" k rest
+  while :; do
+    [ -t 1 ] && clear 2>/dev/null || true
+    case "$view" in
+      week) render_week ;;
+      *)    render_today ;;
+    esac
+    printf '\n%s[t]oday · [w]eek · tab toggle · enter/esc back%s' "$C_DIM" "$C_RESET" >&2
+    IFS= read -rsn1 k </dev/tty || break
+    case "$k" in
+      '')    break ;;                                  # enter
+      $'\e')                                           # esc, or an arrow prefix
+        rest=''; read -rsn2 -t 0.01 rest </dev/tty 2>/dev/null || true
+        [ -z "$rest" ] && break ;;                     # bare esc returns
+      t|T)   view=today ;;
+      w|W)   view=week ;;
+      $'\t') [ "$view" = today ] && view=week || view=today ;;
+    esac
+  done
 }
 
 # ---- picker ----------------------------------------------------------------
@@ -656,7 +797,7 @@ picker_header() {
       else state="■ stopped · $(display_label "$last")"; fi
     else state="not tracking"; fi
   fi
-  printf '%s\nenter start/switch · ^b browse · ^l link · ^f finish · ^s start/stop · ^t today · ^x remove' "$state"
+  printf '%s\nenter start/switch · ^b browse · ^l link · ^f finish · ^s start/stop · ^d dashboard · ^x remove' "$state"
 }
 
 main() {
@@ -667,7 +808,7 @@ main() {
   local out rc=0
   out="$(build_rows | fzf \
       --ansi --delimiter='\t' --with-nth=3 \
-      --print-query --expect=ctrl-b,ctrl-l,ctrl-f,ctrl-s,ctrl-t,ctrl-x \
+      --print-query --expect=ctrl-b,ctrl-l,ctrl-f,ctrl-s,ctrl-d,ctrl-x \
       --prompt='tt> ' --header="$(picker_header)")" || rc=$?
 
   [ "$rc" = "130" ] && exit 0   # Esc / Ctrl-C
@@ -685,15 +826,7 @@ main() {
     ctrl-l) do_associate "" ;;   # link the current/last task -> a Jira ticket
     ctrl-f) do_stop ;;      # finish (stop + note)
     ctrl-s) do_toggle ;;    # pause / resume
-    ctrl-t)                 # today's overview; pause so it can be read
-      do_today
-      printf '\n(enter/esc to return)' >&2
-      # Return on enter (empty read) or esc ($'\e'); ignore other keys so a
-      # stray keypress doesn't dismiss the overview mid-read.
-      while IFS= read -rsn1 _k </dev/tty; do
-        [ -z "$_k" ] && break            # enter
-        [ "$_k" = $'\e' ] && break       # esc
-      done ;;
+    ctrl-d) do_dashboard today ;;   # overview: toggle today / week, enter/esc back
     ctrl-x)                 # forget the selected entry (drops it from recents)
       if [ -n "$tag" ]; then remove_custom "$tag"; fi ;;
     *)
@@ -712,10 +845,12 @@ case "${1:-}" in
   link|associate)  shift; do_associate "$@" ;;
   status)          do_status ;;
   today|day)       do_today ;;
+  week)            do_week ;;
+  dashboard|dash)  shift; do_dashboard "${1:-today}" ;;
   start)           shift; start_or_switch "${1:-}" ;;
   add|adhoc)       shift; add_entry "$@" ;;
   ""|pick)         main ;;
   rows)            build_rows ;;
-  -h|--help)       sed -n '2,44p' "$0" ;;
+  -h|--help)       sed -n '2,48p' "$0" ;;
   *)               echo "tt: unknown command: $1" >&2; exit 2 ;;
 esac

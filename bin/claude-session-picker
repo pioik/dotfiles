@@ -106,7 +106,8 @@ main() {
   local sel
   sel="$(build_rows | fzf --ansi --delimiter '\t' --with-nth=3 --nth=-1 \
       --preview "$0 --watch {2}" --preview-window 'right,50%,follow' \
-      --prompt 'claude> ' --header 'Claude sessions  (enter: jump)')" || exit 0
+      --bind 'ctrl-c:become(~/bin/claude-new)' \
+      --prompt 'claude> ' --header 'Claude sessions  (enter: jump  ctrl-c: new session)')" || exit 0
   [ -n "$sel" ] || exit 0
   local pane; pane="$(printf '%s' "$sel" | cut -f2)"
   jump "$pane"
