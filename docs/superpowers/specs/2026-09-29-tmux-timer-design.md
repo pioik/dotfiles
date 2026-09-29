@@ -23,8 +23,10 @@ remains available for anything beyond today.
 
 ### `~/bin/timer` (`dotfiles/bin/timer`)
 
-One bash script. Depends only on `timew` and coreutils — no `fzf`, no
-network, no credentials.
+One bash script. Depends on `timew`, `jq` (durations and tags are read out
+of `timew export`'s JSON) and bash 4+ for `mapfile` — homebrew bash 5 is
+first on `PATH`, so the shebang is `#!/usr/bin/env bash`, not `/bin/bash`
+(macOS ships bash 3.2). No `fzf`, no network, no credentials.
 
 ### State
 
@@ -49,6 +51,8 @@ session open.
 
 1. If an interval is active, `timew stop`.
 2. `timew export <session-start> - now` → the ids of the session's intervals.
+   Timewarrior ranks ids by recency, so they shift whenever a new interval
+   opens; they are collected and used within the one operation, never stored.
 3. Prompt for a name, then for a note.
 4. `timew tag @id… "<name>"` and `timew annotate @id… "<note>"` across all of
    them in one call each.
@@ -81,8 +85,10 @@ Idle renders `○ —   idle`, paused renders `⏸ 0:23:14   paused`, and the `^
 hint tracks the state (`start` / `pause` / `resume`). The elapsed figure is
 the sum of every interval since the session start, so it survives pauses.
 
-Today's finished sessions are listed on the main screen, so there is no
-separate history view and no third binding.
+Today's finished intervals are grouped by tag before being listed, so a
+session that was paused and resumed appears as one row carrying its summed
+duration. Untagged intervals group under `—`. The list lives on the main
+screen, so there is no separate history view and no third binding.
 
 `q` and `Esc` quit. Quitting never stops a running timer.
 
