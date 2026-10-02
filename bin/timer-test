@@ -38,6 +38,14 @@ today_at() {
   date -v"${1}H" -v"${2}M" -v0S '+%Y-%m-%dT%H:%M:%S'
 }
 
+yesterday_at() {
+  date -v-1d -v"${1}H" -v"${2}M" -v0S '+%Y-%m-%dT%H:%M:%S'
+}
+
+days_ago_at() {
+  date -v-"${1}"d -v"${2}H" -v"${3}M" -v0S '+%Y-%m-%dT%H:%M:%S'
+}
+
 minutes_since_midnight() {
   local hours minutes
   hours="$(date '+%H')"
@@ -191,6 +199,152 @@ test_finish_only_touches_the_current_session() {
 second task' "$(tracked_tags)" 'each session keeps its own tag'
 }
 
+given_a_session_started_at() {
+  mkdir -p "$STATE_DIR"
+  printf '%s\n' "$1" >"$STATE_FILE"
+}
+
+# `timew annotate` REPLACES an annotation, so an interval that already carries a
+# name belongs to some other piece of history and a session must never claim
+# it. Before this was filtered, finishing an unrelated session rewrote the
+# annotations of every interval in the window.
+test_finish_never_touches_an_already_tagged_interval() {
+  reset_tracking
+  skip_unless_clock_past_fixtures 'finish never touches a tagged interval' || return 0
+  timew track "$(today_at 0 5)" - "$(today_at 0 6)" PLAT-989 >/dev/null
+  timew annotate @1 'wrote the migration' >/dev/null
+  timew track "$(today_at 0 8)" - "$(today_at 0 9)" >/dev/null
+  given_a_session_started_at "$(today_at 0 4)"
+
+  session_finish standup 'daily sync'
+
+  assert_equal 'PLAT-989
+standup' "$(tracked_tags)" 'a tagged interval in the window keeps its own tag'
+  assert_equal 'wrote the migration
+daily sync' "$(tracked_annotations)" \
+    'a tagged interval in the window keeps its own annotation'
+}
+
+# `timew export <since> - now` also returns intervals that merely OVERLAP the
+# range, so containment has to be asserted explicitly: an untagged interval
+# that began before the session is not part of it.
+test_finish_never_claims_an_interval_that_started_earlier() {
+  reset_tracking
+  skip_unless_clock_past_fixtures 'finish requires containment' || return 0
+  timew track "$(today_at 0 1)" - "$(today_at 0 30)" >/dev/null
+  timew track "$(today_at 0 35)" - "$(today_at 0 36)" >/dev/null
+  given_a_session_started_at "$(today_at 0 4)"
+
+  session_finish standup 'daily sync'
+
+  assert_equal '
+standup' "$(tracked_tags)" \
+    'an interval that started before the session is not tagged'
+  assert_equal '
+daily sync' "$(tracked_annotations)" \
+    'an interval that started before the session is not annotated'
+}
+
+# An abandoned session must not be able to sweep up a later day's untagged
+# intervals, so a finish past the age limit writes nothing and says so.
+test_finish_refuses_a_session_past_the_age_limit() {
+  reset_tracking
+  skip_unless_clock_past_fixtures 'finish refuses a stale session' || return 0
+  timew track "$(today_at 0 5)" - "$(today_at 0 6)" >/dev/null
+  given_a_session_started_at "$(days_ago_at 3 12 0)"
+
+  assert_equal refused \
+    "$(session_finish standup 'daily sync' && echo applied || echo refused)" \
+    'a session past the age limit does not finish'
+  session_finish standup 'daily sync' || true
+  assert_equal yes \
+    "$(case "$FINISH_ERROR" in *"${MAX_SESSION_AGE_HOURS}h limit"*) echo yes ;; *) echo no ;; esac)" \
+    'the user is told the session is too old'
+  assert_equal yes \
+    "$(case "$FINISH_ERROR" in *'"standup" / "daily sync"'*) echo yes ;; *) echo no ;; esac)" \
+    'the refusal repeats the name and note so neither is lost'
+  assert_equal '' "$(tracked_tags)" 'a refused finish tags nothing'
+  assert_equal '' "$(tracked_annotations)" 'a refused finish annotates nothing'
+  assert_equal open "$(session_is_open && echo open || echo closed)" \
+    'a refused finish leaves the session open'
+}
+
+# Timewarrior reads some plausible names -- a bare ticket number, a duration,
+# an id reference -- as dates and ids. Those are rejected before `timew tag` is
+# reached, with the note already saved.
+test_name_validation_rejects_what_timewarrior_reads_as_a_date() {
+  assert_equal no "$(name_is_taggable 604 && echo yes || echo no)" \
+    'a bare number is not a usable name'
+  assert_equal no "$(name_is_taggable '@2' && echo yes || echo no)" \
+    'an id reference is not a usable name'
+  assert_equal no "$(name_is_taggable 1h && echo yes || echo no)" \
+    'a duration is not a usable name'
+  assert_equal no "$(name_is_taggable 2026-10-01 && echo yes || echo no)" \
+    'an ISO date is not a usable name'
+  assert_equal yes "$(name_is_taggable 'CN-604 review' && echo yes || echo no)" \
+    'a ticket reference with a word is a usable name'
+  assert_equal yes "$(name_is_taggable '' && echo yes || echo no)" \
+    'an empty name is allowed and leaves the intervals untagged'
+}
+
+# A name timewarrior will not accept must not abort the finish: the note stays,
+# the session stays open, and the user is told so they can retry.
+test_finish_reports_a_rejected_name_without_losing_the_note() {
+  reset_tracking
+  skip_unless_clock_past_fixtures 'finish reports a rejected name' || return 0
+  given_a_one_interval_session
+
+  assert_equal refused \
+    "$(session_finish 604 'the note' && echo applied || echo refused)" \
+    'a name timewarrior reads as a date does not finish the session'
+  session_finish 604 'the note' || true
+  assert_equal yes \
+    "$(case "$FINISH_ERROR" in *604*) echo yes ;; *) echo no ;; esac)" \
+    'the rejected name is reported back to the user'
+  assert_equal '' "$(tracked_tags)" 'a rejected name tags nothing'
+  assert_equal 'the note' "$(tracked_annotations)" \
+    'a rejected name keeps the note that was already typed'
+  assert_equal open "$(session_is_open && echo open || echo closed)" \
+    'a rejected name leaves the session open'
+
+  session_finish standup 'the note'
+  assert_equal standup "$(tracked_tags)" 'retrying with another name works'
+  assert_equal idle "$(session_state)" 'the retry closes the session'
+}
+
+# "today" slips past the shape check and is only refused by timewarrior itself,
+# so the exit status of `timew tag` has to be checked too.
+test_finish_checks_the_exit_status_of_timew_tag() {
+  reset_tracking
+  skip_unless_clock_past_fixtures 'finish checks timew tag status' || return 0
+  given_a_one_interval_session
+
+  assert_equal refused \
+    "$(session_finish today 'the note' && echo applied || echo refused)" \
+    'a name timewarrior rejects at runtime does not finish the session'
+  assert_equal '' "$(tracked_tags)" 'the rejected tag is not applied'
+  assert_equal open "$(session_is_open && echo open || echo closed)" \
+    'a runtime rejection leaves the session open'
+}
+
+# A `timew start` issued outside the popup leaves no state file. The session
+# start has to be read BEFORE the clock is stopped, because dom.active.start
+# ceases to exist the moment the interval closes.
+test_finish_handles_an_externally_started_interval() {
+  reset_tracking
+  skip_unless_clock_past_fixtures 'finish handles an external start' || return 0
+  timew start "$(today_at 0 5)" >/dev/null
+  rm -f "$STATE_FILE"
+
+  session_finish 'CN-604 review' 'reviewed the MR'
+
+  assert_equal 'CN-604 review' "$(tracked_tags)" \
+    'an externally started interval is tagged at finish'
+  assert_equal 'reviewed the MR' "$(tracked_annotations)" \
+    'an externally started interval is annotated at finish'
+  assert_equal idle "$(session_state)" 'the external interval is closed'
+}
+
 test_duration_formatting() {
   assert_equal '0:00:00' "$(format_hms 0)" 'format_hms zero'
   assert_equal '0:23:14' "$(format_hms 1394)" 'format_hms under an hour'
@@ -198,6 +352,23 @@ test_duration_formatting() {
   assert_equal '0:00' "$(format_hm 0)" 'format_hm zero'
   assert_equal '3:41' "$(format_hm 13260)" 'format_hm hours and minutes'
   assert_equal '18:07' "$(format_hm 65220)" 'format_hm past ten hours'
+}
+
+# A duration that could not be determined must never render as zero, which
+# reads as "no time tracked" and hides a timewarrior failure.
+test_an_unknown_duration_is_not_rendered_as_zero() {
+  assert_equal "$DURATION_UNAVAILABLE" "$(format_hms '')" \
+    'an unknown duration is not formatted as 0:00:00'
+  assert_equal "$DURATION_UNAVAILABLE" "$(format_hm '')" \
+    'an unknown duration is not formatted as 0:00'
+}
+
+test_a_failed_export_is_reported_not_counted_as_zero() {
+  reset_tracking
+  assert_equal failed \
+    "$(tracked_seconds_since 'not-a-timestamp' >/dev/null 2>&1 \
+      && echo ok || echo failed)" \
+    'a failed timewarrior export returns nonzero instead of zero seconds'
 }
 
 test_elapsed_is_zero_when_idle() {
@@ -233,6 +404,38 @@ test_today_rows_group_by_tag() {
 2400	CN-604 review	reviewed the batch import MR' "$(today_rows)" \
     'rows group by tag, newest group first'
   assert_equal 2700 "$(today_total_seconds)" 'today total sums every interval'
+}
+
+# `timew export` returns intervals unclipped, so an interval straddling
+# midnight used to count in full against today -- the headline figure could be
+# an hour or more higher than `timew summary today`.
+test_today_figures_clip_at_midnight() {
+  reset_tracking
+  skip_unless_clock_past_fixtures "today's figures clip at midnight" || return 0
+  timew track "$(yesterday_at 23 0)" - "$(today_at 1 0)" 'night work' >/dev/null
+
+  assert_equal 3600 "$(today_total_seconds)" \
+    "today's total counts only the part of the interval that falls today"
+  assert_equal "3600	night work	" "$(today_rows)" \
+    "today's rows clip at midnight as well"
+}
+
+# The rows used to exclude the open interval while the total included it, so
+# they never summed to the headline figure during a session. The two numbers
+# are measured a moment apart, hence the one-second tolerance.
+test_today_rows_include_the_open_interval() {
+  reset_tracking
+  skip_unless_clock_past_fixtures 'rows include the open interval' || return 0
+  timew track "$(today_at 0 5)" - "$(today_at 0 35)" 'CN-604 review' >/dev/null
+  timew start "$(today_at 1 0)" >/dev/null
+
+  local rows_total total difference
+  rows_total="$(today_rows | awk -F'\t' '{ sum += $1 } END { print sum + 0 }')"
+  total="$(today_total_seconds)"
+  difference=$((rows_total - total))
+  assert_equal yes \
+    "$(if [ "${difference#-}" -le 1 ]; then echo yes; else echo no; fi)" \
+    "today's rows sum to today's total while a session is running"
 }
 
 test_toggle_hint_tracks_state() {
@@ -365,10 +568,21 @@ run_suite() {
   test_finish_with_empty_note_skips_the_annotation
   test_finish_without_a_session_is_a_no_op
   test_finish_only_touches_the_current_session
+  test_finish_never_touches_an_already_tagged_interval
+  test_finish_never_claims_an_interval_that_started_earlier
+  test_finish_refuses_a_session_past_the_age_limit
+  test_name_validation_rejects_what_timewarrior_reads_as_a_date
+  test_finish_reports_a_rejected_name_without_losing_the_note
+  test_finish_checks_the_exit_status_of_timew_tag
+  test_finish_handles_an_externally_started_interval
   test_duration_formatting
+  test_an_unknown_duration_is_not_rendered_as_zero
+  test_a_failed_export_is_reported_not_counted_as_zero
   test_elapsed_is_zero_when_idle
   test_elapsed_sums_across_pauses
   test_today_rows_group_by_tag
+  test_today_figures_clip_at_midnight
+  test_today_rows_include_the_open_interval
   test_toggle_hint_tracks_state
   test_render_shows_idle_state
   test_render_shows_a_running_session_and_todays_rows

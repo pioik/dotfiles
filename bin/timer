@@ -27,9 +27,34 @@ readonly SECONDS_PER_MINUTE=60
 # cannot read, so every duration goes through strptime with this format.
 readonly TIMEW_TIMESTAMP_FORMAT='%Y%m%dT%H%M%SZ'
 
+# How `timew get dom.active.start` prints a timestamp. The session state file
+# holds the same format, so this is also what `date` must produce and parse.
+readonly LOCAL_TIMESTAMP_FORMAT='%Y-%m-%dT%H:%M:%S'
+
+# A session that was abandoned rather than finished must not be allowed to
+# sweep up untagged intervals from days ago, so a finish older than this
+# refuses to write anything and says so. One day: forgetting to finish before
+# going home is normal, forgetting for a week is not.
+readonly MAX_SESSION_AGE_HOURS=24
+
 readonly REDRAW_INTERVAL_SECONDS=1
 readonly ROW_LABEL_WIDTH=22
 readonly UNTAGGED_LABEL='—'
+# Shown in place of a duration that could not be determined, so that a failed
+# `timew export` never reads as "no time tracked".
+readonly DURATION_UNAVAILABLE='--:--'
+
+# Shared jq helpers. `clipped` is the reason they are shared: `timew export`
+# returns intervals that merely OVERLAP the requested range, unclipped, so an
+# interval straddling midnight would otherwise count in full against today.
+readonly JQ_DURATION_PRELUDE='
+  def secs: strptime($format) | mktime;
+  def ends_at: (.end // (now | strftime($format))) | secs;
+  def clipped(from; to):
+    ([(.start | secs), from] | max) as $clipped_start
+    | ([ends_at, to] | min) as $clipped_end
+    | if $clipped_end > $clipped_start then $clipped_end - $clipped_start else 0 end;
+'
 
 readonly KEY_TOGGLE=$'\x13' # ctrl-s
 readonly KEY_FINISH=$'\x06' # ctrl-f
@@ -37,8 +62,25 @@ readonly KEY_ESCAPE=$'\x1b'
 
 # A one-shot notice shown on the next render, then cleared.
 MESSAGE=''
+# Why the last session_finish wrote nothing. An out-parameter rather than
+# stdout, so that callers never have to capture session_finish in a subshell.
+FINISH_ERROR=''
 # The terminal settings to restore on exit; set by main.
 SAVED_STTY=''
+
+now_local() {
+  date "+$LOCAL_TIMESTAMP_FORMAT"
+}
+
+start_of_today() {
+  date -v0H -v0M -v0S "+$LOCAL_TIMESTAMP_FORMAT"
+}
+
+# Epoch seconds of a local timestamp in LOCAL_TIMESTAMP_FORMAT. BSD date;
+# this is a macOS dotfiles repo.
+epoch_of_local_timestamp() {
+  date -j -f "$LOCAL_TIMESTAMP_FORMAT" "$1" '+%s'
+}
 
 timer_is_active() {
   [ "$(timew get dom.active)" = "1" ]
@@ -59,14 +101,32 @@ session_state() {
   fi
 }
 
-# The session's start timestamp. Falls back to the active interval's start so
-# that a `timew start` issued outside this script is still finishable.
+# The session's start timestamp, or nothing at all when there is no session.
+# With no state file it falls back to the active interval's start, so that an
+# untagged `timew start` issued outside this script is still finishable -- read
+# it BEFORE stopping the clock, because dom.active.start stops existing the
+# moment the interval closes.
 session_started_at() {
   if session_is_open; then
     cat "$STATE_FILE"
-  else
+    return 0
+  fi
+  if timer_is_active; then
     timew get dom.active.start
   fi
+  return 0
+}
+
+# Seconds since the session began.
+session_age_seconds() {
+  local started_at="$1"
+  echo "$(( $(date '+%s') - $(epoch_of_local_timestamp "$started_at") ))"
+}
+
+session_age_is_within_limit() {
+  local started_at="$1"
+  [ "$(session_age_seconds "$started_at")" \
+    -le "$((MAX_SESSION_AGE_HOURS * SECONDS_PER_HOUR))" ]
 }
 
 session_start() {
@@ -80,7 +140,7 @@ session_start() {
 # carries no information, and without this a double-tap of ^s would abort the
 # script while leaving the clock running.
 stop_or_discard_active_interval() {
-  if [ "$(timew get dom.active.start)" = "$(date '+%Y-%m-%dT%H:%M:%S')" ]; then
+  if [ "$(timew get dom.active.start)" = "$(now_local)" ]; then
     timew cancel >/dev/null
     return 0
   fi
@@ -103,41 +163,130 @@ session_toggle() {
   esac
 }
 
-# Ids of every interval the open session covers. Timewarrior ranks ids by
-# recency, so they shift whenever an interval opens -- collect and use them
-# within one operation, never store them.
+# Ids of the intervals a session starting at <timestamp> is allowed to claim.
+# Two filters, both load-bearing, because `timew annotate` REPLACES an
+# annotation and would destroy a note the user wrote months ago:
+#
+#   * no tags -- a session's own intervals are untagged until finish, so
+#     anything already named belongs to some other piece of history;
+#   * starts at or after the session start -- `timew export` also returns
+#     intervals that merely overlap the range, so containment has to be
+#     asserted here rather than left to the range.
+#
+# Timewarrior ranks ids by recency, so they shift whenever an interval opens --
+# collect and use them within one operation, never store them.
 session_interval_ids() {
-  timew export "$(session_started_at)" - now | jq -r '.[].id | "@" + tostring'
+  local started_at="$1" exported
+  if ! exported="$(timew export "$started_at" - now)"; then
+    return 1
+  fi
+  printf '%s' "$exported" | jq -r \
+    --arg format "$TIMEW_TIMESTAMP_FORMAT" \
+    --argjson from "$(epoch_of_local_timestamp "$started_at")" \
+    "$JQ_DURATION_PRELUDE"'
+      .[]
+      | select(((.tags // []) | length) == 0)
+      | select((.start | secs) >= $from)
+      | .id | "@" + tostring'
+}
+
+# Timewarrior reads the words of a tag list as dates and ids wherever it can,
+# so some plausible names are rejected with exit 255 instead of being applied.
+# These are the shapes that can be recognized without reimplementing its date
+# grammar; the rest are caught by checking `timew tag`'s exit status.
+name_is_taggable() {
+  local name="$1"
+  case "$name" in
+    '') return 0 ;; # an empty name deliberately leaves the intervals untagged
+    @*) return 1 ;; # an id reference, never a tag
+  esac
+  if [[ "$name" =~ ^[0-9]+$ ]]; then
+    return 1 # a bare number is a date hint
+  fi
+  if [[ "$name" =~ ^[0-9]+[a-zA-Z]+$ ]]; then
+    return 1 # a duration such as 1h or 30min
+  fi
+  if [[ "$name" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+    return 1 # an ISO date
+  fi
+  return 0
+}
+
+# Stamp the name and note onto the session's intervals. The note goes on first
+# on purpose: if timewarrior then rejects the name, the text the user typed is
+# already saved and the intervals are still untagged, so pressing ^f again with
+# a different name picks up exactly where this left off.
+apply_name_and_note() {
+  local started_at="$1" name="$2" note="$3" id_lines
+  if ! id_lines="$(session_interval_ids "$started_at")"; then
+    FINISH_ERROR='timewarrior export failed, nothing was changed'
+    return 1
+  fi
+  local ids=()
+  if [ -n "$id_lines" ]; then
+    mapfile -t ids <<<"$id_lines"
+  fi
+  if [ "${#ids[@]}" -eq 0 ]; then
+    return 0 # nothing was tracked, or it was already named: just close up
+  fi
+  if [ -n "$note" ] && ! timew annotate "${ids[@]}" "$note" >/dev/null; then
+    FINISH_ERROR='timewarrior refused the note, nothing was changed'
+    return 1
+  fi
+  if [ -z "$name" ]; then
+    return 0
+  fi
+  if ! name_is_taggable "$name"; then
+    FINISH_ERROR="timewarrior reads \"$name\" as a date, not a name; your note is saved, press ^f again with a word added to it"
+    return 1
+  fi
+  # stderr is dropped because the condition is reported through FINISH_ERROR
+  # instead; letting timewarrior write over the popup would only hide it.
+  if ! timew tag "${ids[@]}" "$name" >/dev/null 2>&1; then
+    FINISH_ERROR="timewarrior will not accept \"$name\" as a name; your note is saved, press ^f again with another name"
+    return 1
+  fi
+  return 0
 }
 
 # Close the session: stop the clock, then stamp the name and note onto every
 # interval the session covered. An empty name leaves the intervals untagged
 # rather than aborting; an empty note simply records no annotation.
+#
+# Returns nonzero with a reason in FINISH_ERROR when the session could not be
+# closed, leaving it open and re-finishable rather than half-written.
 session_finish() {
-  local name="$1" note="$2"
+  local name="$1" note="$2" started_at
+  FINISH_ERROR=''
   if ! session_is_open && ! timer_is_active; then
     return 0
+  fi
+  # Before stopping: once the interval closes there is no dom.active.start for
+  # the no-state-file case to fall back on.
+  started_at="$(session_started_at)"
+  if [ -z "$started_at" ]; then
+    FINISH_ERROR='cannot tell when this session started, nothing was changed'
+    return 1
+  fi
+  if ! session_age_is_within_limit "$started_at"; then
+    FINISH_ERROR="this session has been open since $started_at, over the ${MAX_SESSION_AGE_HOURS}h limit; nothing was changed -- name it with timew, then delete $STATE_FILE. Your text: \"$name\" / \"$note\""
+    return 1
   fi
   if timer_is_active; then
     stop_or_discard_active_interval
   fi
-
-  local ids=()
-  mapfile -t ids < <(session_interval_ids)
-  if [ "${#ids[@]}" -gt 0 ]; then
-    if [ -n "$name" ]; then
-      timew tag "${ids[@]}" "$name" >/dev/null
-    fi
-    if [ -n "$note" ]; then
-      timew annotate "${ids[@]}" "$note" >/dev/null
-    fi
+  if ! apply_name_and_note "$started_at" "$name" "$note"; then
+    return 1
   fi
-
   rm -f "$STATE_FILE"
 }
 
 format_hms() {
   local total="$1"
+  if [ -z "$total" ]; then
+    printf '%s' "$DURATION_UNAVAILABLE"
+    return 0
+  fi
   printf '%d:%02d:%02d' \
     "$((total / SECONDS_PER_HOUR))" \
     "$((total % SECONDS_PER_HOUR / SECONDS_PER_MINUTE))" \
@@ -146,47 +295,67 @@ format_hms() {
 
 format_hm() {
   local total="$1"
+  if [ -z "$total" ]; then
+    printf '%s' "$DURATION_UNAVAILABLE"
+    return 0
+  fi
   printf '%d:%02d' \
     "$((total / SECONDS_PER_HOUR))" \
     "$((total % SECONDS_PER_HOUR / SECONDS_PER_MINUTE))"
 }
 
-# Seconds tracked between <timestamp> and now. An interval that is still open
-# is exported without an end, and counts up to now.
+# Seconds tracked in the window from <timestamp> to now, with every interval
+# clipped to that window. An interval that is still open is exported without an
+# end, and counts up to now. Returns nonzero when timewarrior fails, so that a
+# failed export cannot be mistaken for an idle day.
 tracked_seconds_since() {
-  local since="$1"
-  timew export "$since" - now | jq -r \
-    --arg format "$TIMEW_TIMESTAMP_FORMAT" '
-      def secs: strptime($format) | mktime;
-      [ .[] | ((.end // (now | strftime($format))) | secs) - (.start | secs) ]
-      | add // 0'
+  local since="$1" exported
+  if ! exported="$(timew export "$since" - now)"; then
+    return 1
+  fi
+  printf '%s' "$exported" | jq -r \
+    --arg format "$TIMEW_TIMESTAMP_FORMAT" \
+    --argjson from "$(epoch_of_local_timestamp "$since")" \
+    --argjson to "$(date '+%s')" \
+    "$JQ_DURATION_PRELUDE"'
+      [ .[] | clipped($from; $to) ] | add // 0'
 }
 
 session_elapsed_seconds() {
-  if ! session_is_open && ! timer_is_active; then
+  local started_at
+  started_at="$(session_started_at)"
+  if [ -z "$started_at" ]; then
     echo 0
     return 0
   fi
-  tracked_seconds_since "$(session_started_at)"
+  tracked_seconds_since "$started_at"
 }
 
 today_total_seconds() {
-  tracked_seconds_since today
+  tracked_seconds_since "$(start_of_today)"
 }
 
-# Today's closed intervals as <seconds>\t<tag>\t<note>, grouped by tag so a
-# paused and resumed session is one row, most recently touched group first.
+# Today's intervals as <seconds>\t<tag>\t<note>, grouped by tag so a paused and
+# resumed session is one row, most recently touched group first. Every interval
+# is clipped to today and the open one is included, so the rows always sum to
+# today_total_seconds.
 today_rows() {
-  timew export today - now | jq -r \
-    --arg format "$TIMEW_TIMESTAMP_FORMAT" '
-      def secs: strptime($format) | mktime;
-      [ .[] | select(.end) ]
-      | group_by((.tags // []) | join(" "))
+  local since exported
+  since="$(start_of_today)"
+  if ! exported="$(timew export "$since" - now)"; then
+    return 1
+  fi
+  printf '%s' "$exported" | jq -r \
+    --arg format "$TIMEW_TIMESTAMP_FORMAT" \
+    --argjson from "$(epoch_of_local_timestamp "$since")" \
+    --argjson to "$(date '+%s')" \
+    "$JQ_DURATION_PRELUDE"'
+      group_by((.tags // []) | join(" "))
       | map({
           tag: ((.[0].tags // []) | join(" ")),
-          seconds: (map((.end | secs) - (.start | secs)) | add),
+          seconds: (map(clipped($from; $to)) | add),
           note: ([ .[] | .annotation // empty ] | last // ""),
-          last: (map(.end | secs) | max)
+          last: (map([ends_at, $to] | min) | max)
         })
       | sort_by(-.last)
       | .[]
@@ -216,7 +385,14 @@ render_status_line() {
 }
 
 render_today() {
-  printf '  today  %s\n\n' "$(format_hm "$(today_total_seconds)")"
+  local total
+  if total="$(today_total_seconds)"; then
+    printf '  today  %s\n\n' "$(format_hm "$total")"
+  else
+    printf '  today  %s\n\n' "$DURATION_UNAVAILABLE"
+    notify 'timewarrior export failed'
+  fi
+
   local seconds tag note
   while IFS=$'\t' read -r seconds tag note; do
     printf '  %5s  %-*s %s\n' \
@@ -224,11 +400,16 @@ render_today() {
   done < <(today_rows)
 }
 
+# Writes the whole screen to stdout. Call it directly: see notify.
 render() {
-  local state
+  local state elapsed
   state="$(session_state)"
+  if ! elapsed="$(session_elapsed_seconds)"; then
+    elapsed=''
+    notify 'timewarrior export failed'
+  fi
   printf '\n'
-  render_status_line "$state" "$(session_elapsed_seconds)"
+  render_status_line "$state" "$elapsed"
   printf '\n'
   render_today
   if [ -n "$MESSAGE" ]; then
@@ -276,6 +457,7 @@ prompt_line() {
   printf '%s' "$answer"
 }
 
+# Runs in the current shell so that notify's one-shot MESSAGE survives.
 finish_interactively() {
   if ! session_is_open && ! timer_is_active; then
     notify 'nothing to finish'
@@ -284,7 +466,9 @@ finish_interactively() {
   local name note
   name="$(prompt_line 'what was it?  ')"
   note="$(prompt_line 'note (optional)  ')"
-  session_finish "$name" "$note"
+  if ! session_finish "$name" "$note"; then
+    notify "$FINISH_ERROR"
+  fi
 }
 
 main() {
