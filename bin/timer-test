@@ -1,0 +1,791 @@
+#!/usr/bin/env bash
+# timer-test: exercises bin/timer's non-terminal functions against a throwaway
+# timewarrior database, so the suite never touches real tracked time and needs
+# no network.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+TEST_ROOT="$(mktemp -d)"
+trap 'rm -rf "$TEST_ROOT"' EXIT
+
+export TIMEWARRIORDB="$TEST_ROOT/timewarrior"
+export TIMER_STATE_DIR="$TEST_ROOT/state"
+mkdir -p "$TIMEWARRIORDB" "$TIMER_STATE_DIR"
+
+failures=0
+checks=0
+skipped=0
+
+assert_equal() {
+  local expected="$1" actual="$2" label="$3"
+  checks=$((checks + 1))
+  if [ "$expected" = "$actual" ]; then
+    printf '  ok   %s\n' "$label"
+  else
+    printf '  FAIL %s\n         expected: %s\n         actual:   %s\n' \
+      "$label" "$expected" "$actual"
+    failures=$((failures + 1))
+  fi
+}
+
+# Fixtures are anchored to fixed times after midnight rather than to offsets
+# from now, so that `timew export today` always covers them. A run in the first
+# 70 minutes of the day cannot place them in the past, so those tests skip.
+readonly EARLIEST_FIXTURE_MINUTES=70
+readonly MINUTES_PER_HOUR=60
+
+today_at() {
+  date -v"${1}H" -v"${2}M" -v0S '+%Y-%m-%dT%H:%M:%S'
+}
+
+yesterday_at() {
+  date -v-1d -v"${1}H" -v"${2}M" -v0S '+%Y-%m-%dT%H:%M:%S'
+}
+
+days_ago_at() {
+  date -v-"${1}"d -v"${2}H" -v"${3}M" -v0S '+%Y-%m-%dT%H:%M:%S'
+}
+
+minutes_since_midnight() {
+  local hours minutes
+  hours="$(date '+%H')"
+  minutes="$(date '+%M')"
+  echo $((10#$hours * MINUTES_PER_HOUR + 10#$minutes))
+}
+
+# Fixtures at fixed clock times need the day to have advanced past them. A skip
+# is counted and printed in the summary, and TIMER_TEST_STRICT=1 turns it into
+# a failure, so an automated run can never pass on a half-executed suite.
+skip_unless_clock_past_fixtures() {
+  local label="$1"
+  if [ "$(minutes_since_midnight)" -lt "$EARLIEST_FIXTURE_MINUTES" ]; then
+    printf '  skip %s (needs the clock past 01:10)\n' "$label"
+    skipped=$((skipped + 1))
+    return 1
+  fi
+  return 0
+}
+
+# Drop every interval so each test starts from a known-empty database.
+reset_tracking() {
+  if timer_is_active; then
+    timew cancel >/dev/null 2>&1 || true
+  fi
+  rm -rf "$TIMEWARRIORDB"
+  mkdir -p "$TIMEWARRIORDB"
+  rm -f "$STATE_FILE"
+}
+
+# shellcheck source=/dev/null
+source "$SCRIPT_DIR/timer"
+
+test_state_machine() {
+  reset_tracking
+  assert_equal idle "$(session_state)" 'state is idle with no session'
+
+  session_toggle
+  assert_equal running "$(session_state)" 'toggle from idle starts tracking'
+
+  session_toggle
+  assert_equal paused "$(session_state)" 'toggle while running pauses'
+
+  session_toggle
+  assert_equal running "$(session_state)" 'toggle while paused resumes'
+}
+
+test_pause_keeps_session_open() {
+  reset_tracking
+  session_start
+  local started_at
+  started_at="$(session_started_at)"
+  session_pause
+  assert_equal open "$(session_is_open && echo open || echo closed)" \
+    'pause leaves the session open'
+  assert_equal "$started_at" "$(session_started_at)" \
+    'pause preserves the session start timestamp'
+}
+
+# The discard-or-stop decision, tested as a predicate with both timestamps
+# given explicitly. Asserting it through a live start/pause would depend on the
+# two calls landing in the same wall-clock second, which is a coin toss.
+test_sub_second_detection() {
+  assert_equal yes \
+    "$(interval_is_sub_second '2026-10-02T09:08:29' '2026-10-02T09:08:29' \
+      && echo yes || echo no)" \
+    'an interval closed in the second it opened is sub-second'
+  assert_equal no \
+    "$(interval_is_sub_second '2026-10-02T09:08:29' '2026-10-02T09:08:30' \
+      && echo yes || echo no)" \
+    'an interval closed a second later is not sub-second'
+}
+
+# Starting and pausing immediately is a double-tap of ^s. Whichever side of a
+# second boundary the two calls land on, the script must not abort and must not
+# leave the clock running.
+test_pause_immediately_after_start_leaves_nothing_active() {
+  reset_tracking
+  session_start
+  session_pause
+  assert_equal paused "$(session_state)" 'an immediate pause still pauses'
+  assert_equal open "$(session_is_open && echo open || echo closed)" \
+    'an immediate pause leaves the session open'
+  assert_equal 0 "$(timew get dom.active)" \
+    'an immediate pause leaves no interval active'
+}
+
+# Tags of every interval in the test database, one interval per line.
+tracked_tags() {
+  timew export | jq -r '.[] | ((.tags // []) | join(","))'
+}
+
+tracked_annotations() {
+  timew export | jq -r '.[] | (.annotation // "")'
+}
+
+# A closed session of two intervals, plus the state file that covers them.
+# Built with `timew track` rather than live start/pause/resume: intervals
+# opened and closed within one second are discarded, so a live session would
+# leave nothing to tag.
+given_a_two_interval_session() {
+  timew track "$(today_at 0 5)" - "$(today_at 0 6)" >/dev/null
+  timew track "$(today_at 0 8)" - "$(today_at 0 9)" >/dev/null
+  mkdir -p "$STATE_DIR"
+  today_at 0 4 >"$STATE_FILE"
+}
+
+given_a_one_interval_session() {
+  timew track "$(today_at 0 5)" - "$(today_at 0 6)" >/dev/null
+  mkdir -p "$STATE_DIR"
+  today_at 0 4 >"$STATE_FILE"
+}
+
+test_finish_tags_every_interval_of_the_session() {
+  reset_tracking
+  skip_unless_clock_past_fixtures 'finish tags every interval' || return 0
+  given_a_two_interval_session
+  session_finish 'CN-604 review' 'reviewed the batch import MR'
+
+  assert_equal idle "$(session_state)" 'finish closes the session'
+  assert_equal 'CN-604 review
+CN-604 review' "$(tracked_tags)" 'finish tags both intervals of the session'
+  assert_equal 'reviewed the batch import MR
+reviewed the batch import MR' "$(tracked_annotations)" \
+    'finish annotates both intervals of the session'
+}
+
+test_finish_with_empty_name_leaves_intervals_untagged() {
+  reset_tracking
+  skip_unless_clock_past_fixtures 'finish with an empty name' || return 0
+  given_a_one_interval_session
+  session_finish '' 'just a note'
+
+  assert_equal idle "$(session_state)" 'finish with an empty name still closes'
+  assert_equal '' "$(tracked_tags)" 'an empty name leaves the interval untagged'
+  assert_equal 'just a note' "$(tracked_annotations)" \
+    'an empty name still records the note'
+}
+
+test_finish_with_empty_note_skips_the_annotation() {
+  reset_tracking
+  skip_unless_clock_past_fixtures 'finish with an empty note' || return 0
+  given_a_one_interval_session
+  session_finish standup ''
+
+  assert_equal standup "$(tracked_tags)" 'the tag is still applied'
+  assert_equal '' "$(tracked_annotations)" 'an empty note leaves no annotation'
+}
+
+test_finish_without_a_session_is_a_no_op() {
+  reset_tracking
+  session_finish whatever 'note'
+  assert_equal idle "$(session_state)" 'finishing nothing leaves state idle'
+  assert_equal '' "$(tracked_tags)" 'finishing nothing records no interval'
+}
+
+test_finish_only_touches_the_current_session() {
+  reset_tracking
+  skip_unless_clock_past_fixtures 'finish only touches the current session' || return 0
+  given_a_one_interval_session
+  session_finish 'first task' 'first note'
+
+  timew track "$(today_at 0 20)" - "$(today_at 0 21)" >/dev/null
+  today_at 0 19 >"$STATE_FILE"
+  session_finish 'second task' 'second note'
+
+  assert_equal 'first task
+second task' "$(tracked_tags)" 'each session keeps its own tag'
+}
+
+given_a_session_started_at() {
+  mkdir -p "$STATE_DIR"
+  printf '%s\n' "$1" >"$STATE_FILE"
+}
+
+# `timew annotate` REPLACES an annotation, so an interval that already carries a
+# name belongs to some other piece of history and a session must never claim
+# it. Before this was filtered, finishing an unrelated session rewrote the
+# annotations of every interval in the window.
+test_finish_never_touches_an_already_tagged_interval() {
+  reset_tracking
+  skip_unless_clock_past_fixtures 'finish never touches a tagged interval' || return 0
+  timew track "$(today_at 0 5)" - "$(today_at 0 6)" PLAT-989 >/dev/null
+  timew annotate @1 'wrote the migration' >/dev/null
+  timew track "$(today_at 0 8)" - "$(today_at 0 9)" >/dev/null
+  given_a_session_started_at "$(today_at 0 4)"
+
+  session_finish standup 'daily sync'
+
+  assert_equal 'PLAT-989
+standup' "$(tracked_tags)" 'a tagged interval in the window keeps its own tag'
+  assert_equal 'wrote the migration
+daily sync' "$(tracked_annotations)" \
+    'a tagged interval in the window keeps its own annotation'
+}
+
+# `timew export <since> - now` also returns intervals that merely OVERLAP the
+# range, so containment has to be asserted explicitly: an untagged interval
+# that began before the session is not part of it.
+test_finish_never_claims_an_interval_that_started_earlier() {
+  reset_tracking
+  skip_unless_clock_past_fixtures 'finish requires containment' || return 0
+  timew track "$(today_at 0 1)" - "$(today_at 0 30)" >/dev/null
+  timew track "$(today_at 0 35)" - "$(today_at 0 36)" >/dev/null
+  given_a_session_started_at "$(today_at 0 4)"
+
+  session_finish standup 'daily sync'
+
+  assert_equal '
+standup' "$(tracked_tags)" \
+    'an interval that started before the session is not tagged'
+  assert_equal '
+daily sync' "$(tracked_annotations)" \
+    'an interval that started before the session is not annotated'
+}
+
+# An abandoned session must not be able to sweep up a later day's untagged
+# intervals, so a finish past the age limit writes nothing and says so.
+test_finish_refuses_a_session_past_the_age_limit() {
+  reset_tracking
+  skip_unless_clock_past_fixtures 'finish refuses a stale session' || return 0
+  timew track "$(today_at 0 5)" - "$(today_at 0 6)" >/dev/null
+  given_a_session_started_at "$(days_ago_at 3 12 0)"
+
+  assert_equal refused \
+    "$(session_finish standup 'daily sync' && echo applied || echo refused)" \
+    'a session past the age limit does not finish'
+  session_finish standup 'daily sync' || true
+  assert_equal yes \
+    "$(case "$FINISH_ERROR" in *"${MAX_SESSION_AGE_HOURS}h limit"*) echo yes ;; *) echo no ;; esac)" \
+    'the user is told the session is too old'
+  assert_equal yes \
+    "$(case "$FINISH_ERROR" in *'"standup" / "daily sync"'*) echo yes ;; *) echo no ;; esac)" \
+    'the refusal repeats the name and note so neither is lost'
+  assert_equal '' "$(tracked_tags)" 'a refused finish tags nothing'
+  assert_equal '' "$(tracked_annotations)" 'a refused finish annotates nothing'
+  assert_equal open "$(session_is_open && echo open || echo closed)" \
+    'a refused finish leaves the session open'
+}
+
+# Timewarrior reads some plausible names -- a bare ticket number, a duration,
+# an id reference -- as dates and ids. Those are rejected before `timew tag` is
+# reached, with the note already saved.
+test_name_validation_rejects_what_timewarrior_reads_as_a_date() {
+  assert_equal no "$(name_is_taggable 604 && echo yes || echo no)" \
+    'a bare number is not a usable name'
+  assert_equal no "$(name_is_taggable '@2' && echo yes || echo no)" \
+    'an id reference is not a usable name'
+  assert_equal no "$(name_is_taggable 1h && echo yes || echo no)" \
+    'a duration is not a usable name'
+  assert_equal no "$(name_is_taggable 2026-10-01 && echo yes || echo no)" \
+    'an ISO date is not a usable name'
+  assert_equal yes "$(name_is_taggable 'CN-604 review' && echo yes || echo no)" \
+    'a ticket reference with a word is a usable name'
+  assert_equal yes "$(name_is_taggable '' && echo yes || echo no)" \
+    'an empty name is allowed and leaves the intervals untagged'
+}
+
+# A name timewarrior will not accept must not abort the finish: the note stays,
+# the session stays open, and the user is told so they can retry.
+test_finish_reports_a_rejected_name_without_losing_the_note() {
+  reset_tracking
+  skip_unless_clock_past_fixtures 'finish reports a rejected name' || return 0
+  given_a_one_interval_session
+
+  assert_equal refused \
+    "$(session_finish 604 'the note' && echo applied || echo refused)" \
+    'a name timewarrior reads as a date does not finish the session'
+  session_finish 604 'the note' || true
+  assert_equal yes \
+    "$(case "$FINISH_ERROR" in *604*) echo yes ;; *) echo no ;; esac)" \
+    'the rejected name is reported back to the user'
+  assert_equal '' "$(tracked_tags)" 'a rejected name tags nothing'
+  assert_equal 'the note' "$(tracked_annotations)" \
+    'a rejected name keeps the note that was already typed'
+  assert_equal open "$(session_is_open && echo open || echo closed)" \
+    'a rejected name leaves the session open'
+
+  session_finish standup 'the note'
+  assert_equal standup "$(tracked_tags)" 'retrying with another name works'
+  assert_equal idle "$(session_state)" 'the retry closes the session'
+}
+
+# "today" slips past the shape check and is only refused by timewarrior itself,
+# so the exit status of `timew tag` has to be checked too.
+test_finish_checks_the_exit_status_of_timew_tag() {
+  reset_tracking
+  skip_unless_clock_past_fixtures 'finish checks timew tag status' || return 0
+  given_a_one_interval_session
+
+  assert_equal refused \
+    "$(session_finish today 'the note' && echo applied || echo refused)" \
+    'a name timewarrior rejects at runtime does not finish the session'
+  assert_equal '' "$(tracked_tags)" 'the rejected tag is not applied'
+  assert_equal open "$(session_is_open && echo open || echo closed)" \
+    'a runtime rejection leaves the session open'
+}
+
+# `timew annotate` reads a note that is a single date or duration word as part
+# of its own filter: it exits 0, reports "Removed annotation", and stores
+# nothing. The exit status therefore proves nothing and the note is confirmed
+# by reading it back instead.
+test_finish_refuses_a_note_timewarrior_would_swallow() {
+  reset_tracking
+  skip_unless_clock_past_fixtures 'finish refuses a swallowed note' || return 0
+  local note
+  for note in daily today 604 1h; do
+    reset_tracking
+    given_a_one_interval_session
+
+    assert_equal refused \
+      "$(session_finish standup "$note" && echo applied || echo refused)" \
+      "the note '$note' does not finish the session"
+    assert_equal '' "$(tracked_annotations)" \
+      "the note '$note' is not reported as stored when it was dropped"
+    assert_equal '' "$(tracked_tags)" "a dropped note tags nothing ('$note')"
+    assert_equal open "$(session_is_open && echo open || echo closed)" \
+      "a dropped note leaves the session open ('$note')"
+  done
+
+  session_finish standup "$note" || true
+  assert_equal yes \
+    "$(case "$FINISH_ERROR" in *"$note"*) echo yes ;; *) echo no ;; esac)" \
+    'the dropped note is reported back to the user'
+
+  # The session left open by the last iteration is still finishable, so the
+  # user really can retry with a note timewarrior keeps.
+  session_finish standup 'daily sync'
+  assert_equal 'daily sync' "$(tracked_annotations)" \
+    'retrying with a note timewarrior keeps works'
+  assert_equal idle "$(session_state)" 'the retry closes the session'
+}
+
+# The read-back must not reject notes timewarrior stores perfectly well --
+# including an ordinary single word, which is the shape most at risk of being
+# over-rejected by a shape check.
+test_finish_stores_the_notes_timewarrior_accepts() {
+  reset_tracking
+  skip_unless_clock_past_fixtures 'finish stores accepted notes' || return 0
+  given_a_one_interval_session
+  session_finish 'CN-604 review' standup
+  assert_equal standup "$(tracked_annotations)" \
+    'an ordinary single-word note is stored'
+  assert_equal idle "$(session_state)" 'a single-word note closes the session'
+
+  reset_tracking
+  given_a_one_interval_session
+  session_finish 'CN-604 review' 'daily sync'
+  assert_equal 'daily sync' "$(tracked_annotations)" \
+    'a multi-word note starting with a date word is stored'
+}
+
+# The read-back on its own: a note timewarrior removed must not come back as
+# stored, and one that landed must.
+test_note_read_back_reflects_what_timewarrior_kept() {
+  reset_tracking
+  skip_unless_clock_past_fixtures 'the note read-back is accurate' || return 0
+  given_a_one_interval_session
+  local started_at
+  started_at="$(cat "$STATE_FILE")"
+
+  timew annotate @1 daily >/dev/null
+  assert_equal no \
+    "$(note_was_stored "$started_at" daily && echo yes || echo no)" \
+    'a note timewarrior removed is not reported as stored'
+  timew annotate @1 'daily sync' >/dev/null
+  assert_equal yes \
+    "$(note_was_stored "$started_at" 'daily sync' && echo yes || echo no)" \
+    'a note that landed is reported as stored'
+}
+
+# When the filter leaves no interval the session may claim, the name and note
+# the user just typed have nowhere to go. Dropping them without a word is the
+# same defect as losing a note.
+test_finish_reports_a_session_with_no_claimable_interval() {
+  reset_tracking
+  skip_unless_clock_past_fixtures 'finish reports an unclaimable session' || return 0
+  timew track "$(today_at 0 5)" - "$(today_at 0 6)" already-named >/dev/null
+  given_a_session_started_at "$(today_at 0 4)"
+
+  assert_equal refused \
+    "$(session_finish 'real name' 'the note' && echo applied || echo refused)" \
+    'a session with nothing left to name does not finish'
+  session_finish 'real name' 'the note' || true
+  assert_equal yes \
+    "$(case "$FINISH_ERROR" in *'"real name" / "the note"'*) echo yes ;; *) echo no ;; esac)" \
+    'the refusal repeats the typed name and note so neither is lost'
+  assert_equal already-named "$(tracked_tags)" \
+    'the interval that was already named keeps its tag'
+  assert_equal open "$(session_is_open && echo open || echo closed)" \
+    'the session stays open so the typed text can be retried'
+}
+
+# With nothing typed there is nothing to lose, so the same situation just
+# closes the session.
+test_finish_closes_an_unclaimable_session_when_nothing_was_typed() {
+  reset_tracking
+  skip_unless_clock_past_fixtures 'an unclaimable session with no text closes' || return 0
+  timew track "$(today_at 0 5)" - "$(today_at 0 6)" already-named >/dev/null
+  given_a_session_started_at "$(today_at 0 4)"
+
+  session_finish '' ''
+  assert_equal idle "$(session_state)" \
+    'nothing typed means nothing to report, so the session closes'
+}
+
+# A hand-edited or truncated state file used to reach the age arithmetic, which
+# spilled three lines of shell diagnostics onto the popup and then blamed the
+# age limit instead of the file.
+test_finish_reports_a_corrupt_state_file() {
+  reset_tracking
+  given_a_session_started_at garbage
+  local noise="$TEST_ROOT/corrupt-state-stderr.txt"
+
+  assert_equal refused \
+    "$(session_finish standup 'the note' 2>"$noise" && echo applied || echo refused)" \
+    'a corrupt state file does not finish the session'
+  assert_equal 0 "$(wc -c <"$noise" | tr -d ' ')" \
+    'a corrupt state file leaks no shell diagnostics onto the popup'
+  session_finish standup 'the note' 2>/dev/null || true
+  assert_equal yes \
+    "$(case "$FINISH_ERROR" in *'instead of a timestamp'*) echo yes ;; *) echo no ;; esac)" \
+    'the user is told the state file is the problem'
+  assert_equal no \
+    "$(case "$FINISH_ERROR" in *"${MAX_SESSION_AGE_HOURS}h limit"*) echo yes ;; *) echo no ;; esac)" \
+    'a corrupt state file is not reported as an age-limit refusal'
+  assert_equal open "$(session_is_open && echo open || echo closed)" \
+    'a corrupt state file leaves the session open'
+}
+
+# A `timew start` issued outside the popup leaves no state file. The session
+# start has to be read BEFORE the clock is stopped, because dom.active.start
+# ceases to exist the moment the interval closes.
+test_finish_handles_an_externally_started_interval() {
+  reset_tracking
+  skip_unless_clock_past_fixtures 'finish handles an external start' || return 0
+  timew start "$(today_at 0 5)" >/dev/null
+  rm -f "$STATE_FILE"
+
+  session_finish 'CN-604 review' 'reviewed the MR'
+
+  assert_equal 'CN-604 review' "$(tracked_tags)" \
+    'an externally started interval is tagged at finish'
+  assert_equal 'reviewed the MR' "$(tracked_annotations)" \
+    'an externally started interval is annotated at finish'
+  assert_equal idle "$(session_state)" 'the external interval is closed'
+}
+
+test_duration_formatting() {
+  assert_equal '0:00:00' "$(format_hms 0)" 'format_hms zero'
+  assert_equal '0:23:14' "$(format_hms 1394)" 'format_hms under an hour'
+  assert_equal '3:04:05' "$(format_hms 11045)" 'format_hms pads minutes'
+  assert_equal '0:00' "$(format_hm 0)" 'format_hm zero'
+  assert_equal '3:41' "$(format_hm 13260)" 'format_hm hours and minutes'
+  assert_equal '18:07' "$(format_hm 65220)" 'format_hm past ten hours'
+}
+
+# A duration that could not be determined must never render as zero, which
+# reads as "no time tracked" and hides a timewarrior failure.
+test_an_unknown_duration_is_not_rendered_as_zero() {
+  assert_equal "$DURATION_UNAVAILABLE" "$(format_hms '')" \
+    'an unknown duration is not formatted as 0:00:00'
+  assert_equal "$DURATION_UNAVAILABLE" "$(format_hm '')" \
+    'an unknown duration is not formatted as 0:00'
+}
+
+test_a_failed_export_is_reported_not_counted_as_zero() {
+  reset_tracking
+  assert_equal failed \
+    "$(tracked_seconds_since 'not-a-timestamp' >/dev/null 2>&1 \
+      && echo ok || echo failed)" \
+    'a failed timewarrior export returns nonzero instead of zero seconds'
+}
+
+test_elapsed_is_zero_when_idle() {
+  reset_tracking
+  assert_equal 0 "$(session_elapsed_seconds)" 'no session means no elapsed time'
+}
+
+test_elapsed_sums_across_pauses() {
+  reset_tracking
+  skip_unless_clock_past_fixtures 'elapsed sums across pauses' || return 0
+  # Two one-minute intervals with a two-minute pause between them: one session.
+  timew track "$(today_at 0 5)" - "$(today_at 0 6)" >/dev/null
+  timew track "$(today_at 0 8)" - "$(today_at 0 9)" >/dev/null
+  mkdir -p "$STATE_DIR"
+  today_at 0 4 >"$STATE_FILE"
+
+  assert_equal 120 "$(tracked_seconds_since "$(cat "$STATE_FILE")")" \
+    'tracked_seconds_since sums both intervals'
+  assert_equal 120 "$(session_elapsed_seconds)" \
+    'elapsed time survives a pause'
+}
+
+test_today_rows_group_by_tag() {
+  reset_tracking
+  skip_unless_clock_past_fixtures 'rows group by tag' || return 0
+  timew track "$(today_at 0 5)" - "$(today_at 0 35)" 'CN-604 review' >/dev/null
+  timew track "$(today_at 0 40)" - "$(today_at 0 50)" 'CN-604 review' >/dev/null
+  timew track "$(today_at 1 0)" - "$(today_at 1 5)" standup >/dev/null
+  # Ids rank by recency, so @2 is the later of the two CN-604 intervals.
+  timew annotate @2 'reviewed the batch import MR' >/dev/null
+
+  assert_equal '300	standup	
+2400	CN-604 review	reviewed the batch import MR' "$(today_rows)" \
+    'rows group by tag, newest group first'
+  assert_equal 2700 "$(today_total_seconds)" 'today total sums every interval'
+}
+
+# `timew export` returns intervals unclipped, so an interval straddling
+# midnight used to count in full against today -- the headline figure could be
+# an hour or more higher than `timew summary today`.
+test_today_figures_clip_at_midnight() {
+  reset_tracking
+  skip_unless_clock_past_fixtures "today's figures clip at midnight" || return 0
+  timew track "$(yesterday_at 23 0)" - "$(today_at 1 0)" 'night work' >/dev/null
+
+  assert_equal 3600 "$(today_total_seconds)" \
+    "today's total counts only the part of the interval that falls today"
+  assert_equal "3600	night work	" "$(today_rows)" \
+    "today's rows clip at midnight as well"
+}
+
+# The rows used to exclude the open interval while the total included it, so
+# they never summed to the headline figure during a session. The two numbers
+# are measured a moment apart, hence the one-second tolerance.
+test_today_rows_include_the_open_interval() {
+  reset_tracking
+  skip_unless_clock_past_fixtures 'rows include the open interval' || return 0
+  timew track "$(today_at 0 5)" - "$(today_at 0 35)" 'CN-604 review' >/dev/null
+  timew start "$(today_at 1 0)" >/dev/null
+
+  local rows_total total difference
+  rows_total="$(today_rows | awk -F'\t' '{ sum += $1 } END { print sum + 0 }')"
+  total="$(today_total_seconds)"
+  difference=$((rows_total - total))
+  assert_equal yes \
+    "$(if [ "${difference#-}" -le 1 ]; then echo yes; else echo no; fi)" \
+    "today's rows sum to today's total while a session is running"
+}
+
+# More rows than fit in the popup would push the key-hint line out of view, so
+# the list is capped and the remainder counted.
+test_today_rows_are_capped_so_the_key_hints_stay_visible() {
+  reset_tracking
+  skip_unless_clock_past_fixtures 'rows are capped' || return 0
+  local overflow=2 index=0 minute=5
+  while [ "$index" -lt "$((MAX_TODAY_ROWS + overflow))" ]; do
+    timew track "$(today_at 0 "$minute")" - "$(today_at 0 "$((minute + 1))")" \
+      "tag-$index" >/dev/null
+    minute=$((minute + 2))
+    index=$((index + 1))
+  done
+
+  local screen="$TEST_ROOT/capped.txt"
+  render_today >"$screen"
+  assert_equal "$MAX_TODAY_ROWS" "$(grep -c 'tag-' "$screen")" \
+    'at most MAX_TODAY_ROWS rows are rendered'
+  assert_equal yes \
+    "$(grep -q "and $overflow more" "$screen" && echo yes || echo no)" \
+    'the rows left out are counted on screen'
+}
+
+# printf's %-*s pads by BYTES, so a label whose display width differs from its
+# byte count shifts the note column on that row only.
+test_row_labels_are_padded_by_column() {
+  assert_equal 1 "$(printf '%s' "$UNTAGGED_LABEL" | wc -c | tr -d ' ')" \
+    'the untagged label is one byte wide, so padding it is column-accurate'
+  assert_equal 'ab   |' "$(pad_to_width ab 5)|" 'pad_to_width pads to the width'
+  assert_equal 'abcdefg|' "$(pad_to_width abcdefg 5)|" \
+    'pad_to_width never truncates a label wider than the column'
+}
+
+test_toggle_hint_tracks_state() {
+  assert_equal start "$(toggle_hint idle)" 'idle offers start'
+  assert_equal pause "$(toggle_hint running)" 'running offers pause'
+  assert_equal resume "$(toggle_hint paused)" 'paused offers resume'
+}
+
+test_render_shows_idle_state() {
+  reset_tracking
+  local screen
+  screen="$(render)"
+  assert_equal yes \
+    "$(case "$screen" in *"idle"*) echo yes ;; *) echo no ;; esac)" \
+    'the idle screen says idle'
+  assert_equal yes \
+    "$(case "$screen" in *"^s start"*) echo yes ;; *) echo no ;; esac)" \
+    'the idle screen offers start'
+}
+
+test_render_shows_a_running_session_and_todays_rows() {
+  reset_tracking
+  skip_unless_clock_past_fixtures 'render shows a running session' || return 0
+  timew track "$(today_at 0 5)" - "$(today_at 0 35)" 'CN-604 review' >/dev/null
+  session_start
+  local screen
+  screen="$(render)"
+  assert_equal yes \
+    "$(case "$screen" in *"running"*) echo yes ;; *) echo no ;; esac)" \
+    'the screen reports the running session'
+  assert_equal yes \
+    "$(case "$screen" in *"^s pause"*) echo yes ;; *) echo no ;; esac)" \
+    'a running session offers pause'
+  assert_equal yes \
+    "$(case "$screen" in *"CN-604 review"*) echo yes ;; *) echo no ;; esac)" \
+    "today's rows appear on the screen"
+  assert_equal yes \
+    "$(case "$screen" in *"0:30"*) echo yes ;; *) echo no ;; esac)" \
+    "today's total appears on the screen"
+}
+
+test_notify_message_shows_once() {
+  reset_tracking
+  notify 'nothing to finish'
+  # Capture render by REDIRECT, never by command substitution: `$(render)`
+  # runs render in a subshell, where its one-shot clear of MESSAGE cannot
+  # reach this shell, and the second assertion would fail for that reason
+  # alone. A redirect keeps render in the current shell, which is also how
+  # the real loop calls it.
+  local screen="$TEST_ROOT/screen.txt"
+  render >"$screen"
+  assert_equal yes \
+    "$(case "$(cat "$screen")" in *"nothing to finish"*) echo yes ;; *) echo no ;; esac)" \
+    'a notice appears on the next render'
+  render >"$screen"
+  assert_equal no \
+    "$(case "$(cat "$screen")" in *"nothing to finish"*) echo yes ;; *) echo no ;; esac)" \
+    'a notice is cleared after being shown'
+}
+
+# The raw-mode helpers call stty, and the suite has no pty to hand them.
+stub_stty() {
+  stty() { :; }
+}
+
+# prompt_line reads from and writes to $TERMINAL. A plain file stands in for
+# the tty: writes append to the end, reads start at the beginning, so the
+# prompt and the cursor escapes cannot disturb the answer being read.
+with_terminal_file() {
+  local terminal_file="$1"
+  shift
+  local saved="$TERMINAL" status=0
+  TERMINAL="$terminal_file"
+  "$@" || status=$?
+  TERMINAL="$saved"
+  return "$status"
+}
+
+# Every terminal escape must go to the terminal and never to stdout: callers
+# capture prompt_line with $(...), so an escape on its stdout is appended to
+# whatever the user typed.
+test_raw_mode_helpers_write_no_escape_to_stdout() {
+  stub_stty
+  local terminal_file="$TEST_ROOT/escapes"
+  : >"$terminal_file"
+  local captured
+  captured="$(with_terminal_file "$terminal_file" leave_raw_mode)"
+  captured+="$(with_terminal_file "$terminal_file" enter_raw_mode)"
+  unset -f stty
+
+  assert_equal '' "$captured" \
+    'the raw-mode helpers print no terminal escape on stdout'
+  assert_equal yes \
+    "$(case "$(cat "$terminal_file")" in *$'\033[?25h'*) echo yes ;; *) echo no ;; esac)" \
+    'the cursor-show escape is written to the terminal instead'
+  assert_equal yes \
+    "$(case "$(cat "$terminal_file")" in *$'\033[?25l'*) echo yes ;; *) echo no ;; esac)" \
+    'the cursor-hide escape is written to the terminal instead'
+}
+
+prompt_line_answer() {
+  local typed="$1" terminal_file="$TEST_ROOT/prompt"
+  printf '%s\n' "$typed" >"$terminal_file"
+  with_terminal_file "$terminal_file" prompt_line 'what was it?  '
+}
+
+test_prompt_line_returns_only_the_answer() {
+  stub_stty
+  local answer
+  answer="$(prompt_line_answer 'typed name')"
+  local empty
+  empty="$(prompt_line_answer '')"
+  unset -f stty
+
+  assert_equal 'typed name' "$answer" \
+    'prompt_line returns the typed answer with nothing added'
+  assert_equal '' "$empty" \
+    'an empty answer comes back empty, so it still leaves intervals untagged'
+  assert_equal no \
+    "$(case "$answer" in *$'\033'*) echo yes ;; *) echo no ;; esac)" \
+    'the captured answer carries no escape bytes into timewarrior'
+}
+
+run_suite() {
+  test_state_machine
+  test_pause_keeps_session_open
+  test_sub_second_detection
+  test_pause_immediately_after_start_leaves_nothing_active
+  test_finish_tags_every_interval_of_the_session
+  test_finish_with_empty_name_leaves_intervals_untagged
+  test_finish_with_empty_note_skips_the_annotation
+  test_finish_without_a_session_is_a_no_op
+  test_finish_only_touches_the_current_session
+  test_finish_never_touches_an_already_tagged_interval
+  test_finish_never_claims_an_interval_that_started_earlier
+  test_finish_refuses_a_session_past_the_age_limit
+  test_name_validation_rejects_what_timewarrior_reads_as_a_date
+  test_finish_reports_a_rejected_name_without_losing_the_note
+  test_finish_checks_the_exit_status_of_timew_tag
+  test_finish_refuses_a_note_timewarrior_would_swallow
+  test_finish_stores_the_notes_timewarrior_accepts
+  test_note_read_back_reflects_what_timewarrior_kept
+  test_finish_reports_a_session_with_no_claimable_interval
+  test_finish_closes_an_unclaimable_session_when_nothing_was_typed
+  test_finish_reports_a_corrupt_state_file
+  test_finish_handles_an_externally_started_interval
+  test_duration_formatting
+  test_an_unknown_duration_is_not_rendered_as_zero
+  test_a_failed_export_is_reported_not_counted_as_zero
+  test_elapsed_is_zero_when_idle
+  test_elapsed_sums_across_pauses
+  test_today_rows_group_by_tag
+  test_today_figures_clip_at_midnight
+  test_today_rows_include_the_open_interval
+  test_today_rows_are_capped_so_the_key_hints_stay_visible
+  test_row_labels_are_padded_by_column
+  test_toggle_hint_tracks_state
+  test_render_shows_idle_state
+  test_render_shows_a_running_session_and_todays_rows
+  test_notify_message_shows_once
+  test_raw_mode_helpers_write_no_escape_to_stdout
+  test_prompt_line_returns_only_the_answer
+}
+
+run_suite
+printf '\n%d checks, %d failures, %d skipped\n' "$checks" "$failures" "$skipped"
+if [ "${TIMER_TEST_STRICT:-0}" != "0" ] && [ "$skipped" -gt 0 ]; then
+  printf 'TIMER_TEST_STRICT is set and %d test(s) were skipped\n' "$skipped" >&2
+  exit 1
+fi
+[ "$failures" -eq 0 ]

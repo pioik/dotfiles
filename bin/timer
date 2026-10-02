@@ -1,0 +1,630 @@
+#!/usr/bin/env bash
+# timer: minimal start/pause/finish time tracking in a tmux popup, backed by
+# timewarrior.
+#
+# A session spans any number of timewarrior intervals -- pausing closes an
+# interval but leaves the session open. The session's identity (its tag) and
+# its note are captured once, at finish, and applied to every interval the
+# session covers. Starting therefore costs a single keypress with no prompt.
+#
+# State is one file, $TIMER_STATE_DIR/session, holding the ISO timestamp the
+# session began. Its existence IS the session.
+#
+# Keys: ^s start/pause/resume - ^f finish - q quit
+set -euo pipefail
+
+# session_finish uses mapfile, which is bash 4+; macOS /bin/bash is 3.2. Fail
+# here with a readable message rather than halfway through a finish, after the
+# clock has already been stopped.
+readonly MINIMUM_BASH_MAJOR=4
+if [ "${BASH_VERSINFO[0]}" -lt "$MINIMUM_BASH_MAJOR" ]; then
+  printf 'timer: bash %d or newer is required, this is bash %s\n' \
+    "$MINIMUM_BASH_MAJOR" "${BASH_VERSION:-unknown}" >&2
+  exit 1
+fi
+
+STATE_DIR="${TIMER_STATE_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/timer}"
+STATE_FILE="$STATE_DIR/session"
+
+# The terminal this UI reads keys from and writes escapes to. Overridable so
+# the suite can drive the prompts without a pty.
+TERMINAL="${TIMER_TTY:-/dev/tty}"
+
+readonly SECONDS_PER_HOUR=3600
+readonly SECONDS_PER_MINUTE=60
+
+# timew export writes timestamps as 20260929T063758Z, which jq's fromdate
+# cannot read, so every duration goes through strptime with this format.
+readonly TIMEW_TIMESTAMP_FORMAT='%Y%m%dT%H%M%SZ'
+
+# How `timew get dom.active.start` prints a timestamp. The session state file
+# holds the same format, so this is also what `date` must produce and parse.
+readonly LOCAL_TIMESTAMP_FORMAT='%Y-%m-%dT%H:%M:%S'
+
+# A session that was abandoned rather than finished must not be allowed to
+# sweep up untagged intervals from days ago, so a finish older than this
+# refuses to write anything and says so. One day: forgetting to finish before
+# going home is normal, forgetting for a week is not.
+readonly MAX_SESSION_AGE_HOURS=24
+
+readonly REDRAW_INTERVAL_SECONDS=1
+readonly ROW_LABEL_WIDTH=22
+readonly ROW_DURATION_WIDTH=5
+# ASCII on purpose. pad_to_width counts characters, but that count is only
+# character-accurate in a UTF-8 locale, and a tmux popup can land in the C
+# locale -- a single-byte label keeps the note column aligned in both.
+readonly UNTAGGED_LABEL='-'
+# Shown in place of a duration that could not be determined, so that a failed
+# `timew export` never reads as "no time tracked".
+readonly DURATION_UNAVAILABLE='--:--'
+# The popup is sized for this many rows plus the fixed lines around them (see
+# .config/tmux/tmux.conf), so the key hints are never pushed out of view.
+readonly MAX_TODAY_ROWS=10
+
+# Shared jq helpers. `clipped` is the reason they are shared: `timew export`
+# returns intervals that merely OVERLAP the requested range, unclipped, so an
+# interval straddling midnight would otherwise count in full against today.
+readonly JQ_DURATION_PRELUDE='
+  def secs: strptime($format) | mktime;
+  def ends_at: (.end // (now | strftime($format))) | secs;
+  def clipped(from; to):
+    ([(.start | secs), from] | max) as $clipped_start
+    | ([ends_at, to] | min) as $clipped_end
+    | if $clipped_end > $clipped_start then $clipped_end - $clipped_start else 0 end;
+'
+
+# The one definition of "an interval this session may claim" -- see
+# session_interval_ids for why each filter is load-bearing. Both the write and
+# the read-back that confirms it use this, so the two can never disagree about
+# which intervals the session owns. Expects `secs` from JQ_DURATION_PRELUDE and
+# the window start in `$from`.
+readonly JQ_SESSION_INTERVALS_PRELUDE='
+  def session_intervals:
+    .[]
+    | select(((.tags // []) | length) == 0)
+    | select((.start | secs) >= $from);
+'
+
+readonly KEY_TOGGLE=$'\x13' # ctrl-s
+readonly KEY_FINISH=$'\x06' # ctrl-f
+readonly KEY_ESCAPE=$'\x1b'
+
+# A one-shot notice shown on the next render, then cleared.
+MESSAGE=''
+# Why the last session_finish wrote nothing. An out-parameter rather than
+# stdout, so that callers never have to capture session_finish in a subshell.
+FINISH_ERROR=''
+# The terminal settings to restore on exit; set by main.
+SAVED_STTY=''
+
+now_local() {
+  date "+$LOCAL_TIMESTAMP_FORMAT"
+}
+
+start_of_today() {
+  date -v0H -v0M -v0S "+$LOCAL_TIMESTAMP_FORMAT"
+}
+
+# Epoch seconds of a local timestamp in LOCAL_TIMESTAMP_FORMAT. BSD date;
+# this is a macOS dotfiles repo.
+epoch_of_local_timestamp() {
+  date -j -f "$LOCAL_TIMESTAMP_FORMAT" "$1" '+%s'
+}
+
+# Whether a timestamp is readable as LOCAL_TIMESTAMP_FORMAT. A hand-edited or
+# truncated state file otherwise reaches session_age_seconds' arithmetic as an
+# empty string, which spills raw shell diagnostics onto the popup and then
+# blames the age limit. date's own complaint is discarded because this
+# condition is reported through FINISH_ERROR instead.
+timestamp_is_parsable() {
+  epoch_of_local_timestamp "$1" >/dev/null 2>&1
+}
+
+timer_is_active() {
+  [ "$(timew get dom.active)" = "1" ]
+}
+
+session_is_open() {
+  [ -f "$STATE_FILE" ]
+}
+
+# idle (nothing open) | running (tracking) | paused (open, not tracking)
+session_state() {
+  if timer_is_active; then
+    echo running
+  elif session_is_open; then
+    echo paused
+  else
+    echo idle
+  fi
+}
+
+# The session's start timestamp, or nothing at all when there is no session.
+# With no state file it falls back to the active interval's start, so that an
+# untagged `timew start` issued outside this script is still finishable -- read
+# it BEFORE stopping the clock, because dom.active.start stops existing the
+# moment the interval closes.
+session_started_at() {
+  if session_is_open; then
+    cat "$STATE_FILE"
+    return 0
+  fi
+  if timer_is_active; then
+    timew get dom.active.start
+  fi
+  return 0
+}
+
+# Seconds since the session began.
+session_age_seconds() {
+  local started_at="$1"
+  echo "$(( $(date '+%s') - $(epoch_of_local_timestamp "$started_at") ))"
+}
+
+session_age_is_within_limit() {
+  local started_at="$1"
+  [ "$(session_age_seconds "$started_at")" \
+    -le "$((MAX_SESSION_AGE_HOURS * SECONDS_PER_HOUR))" ]
+}
+
+session_start() {
+  timew start >/dev/null
+  mkdir -p "$STATE_DIR"
+  timew get dom.active.start >"$STATE_FILE"
+}
+
+# Timewarrior refuses an end equal to the start, so an interval opened and
+# closed within the same second cannot be stopped. The decision lives in its
+# own predicate so it can be tested without racing the wall clock; the closing
+# time defaults to now for the single caller below.
+interval_is_sub_second() {
+  local started_at="$1" closing_at="${2:-$(now_local)}"
+  [ "$started_at" = "$closing_at" ]
+}
+
+# Close the active interval, discarding a sub-second one instead: it carries no
+# information, and without this a double-tap of ^s would abort the script while
+# leaving the clock running.
+stop_or_discard_active_interval() {
+  if interval_is_sub_second "$(timew get dom.active.start)"; then
+    timew cancel >/dev/null
+    return 0
+  fi
+  timew stop >/dev/null
+}
+
+session_pause() {
+  stop_or_discard_active_interval
+}
+
+session_resume() {
+  timew start >/dev/null
+}
+
+session_toggle() {
+  case "$(session_state)" in
+    idle) session_start ;;
+    running) session_pause ;;
+    paused) session_resume ;;
+  esac
+}
+
+# Ids of the intervals a session starting at <timestamp> is allowed to claim.
+# Two filters, both load-bearing, because `timew annotate` REPLACES an
+# annotation and would destroy a note the user wrote months ago:
+#
+#   * no tags -- a session's own intervals are untagged until finish, so
+#     anything already named belongs to some other piece of history;
+#   * starts at or after the session start -- `timew export` also returns
+#     intervals that merely overlap the range, so containment has to be
+#     asserted here rather than left to the range.
+#
+# Timewarrior ranks ids by recency, so they shift whenever an interval opens --
+# collect and use them within one operation, never store them.
+session_interval_ids() {
+  local started_at="$1" exported
+  if ! exported="$(timew export "$started_at" - now)"; then
+    return 1
+  fi
+  printf '%s' "$exported" | jq -r \
+    --arg format "$TIMEW_TIMESTAMP_FORMAT" \
+    --argjson from "$(epoch_of_local_timestamp "$started_at")" \
+    "$JQ_DURATION_PRELUDE$JQ_SESSION_INTERVALS_PRELUDE"'
+      session_intervals | .id | "@" + tostring'
+}
+
+# Timewarrior reads the words of a tag list as dates and ids wherever it can,
+# so some plausible names are rejected with exit 255 instead of being applied.
+# These are the shapes that can be recognized without reimplementing its date
+# grammar; the rest are caught by checking `timew tag`'s exit status.
+name_is_taggable() {
+  local name="$1"
+  case "$name" in
+    '') return 0 ;; # an empty name deliberately leaves the intervals untagged
+    @*) return 1 ;; # an id reference, never a tag
+  esac
+  if [[ "$name" =~ ^[0-9]+$ ]]; then
+    return 1 # a bare number is a date hint
+  fi
+  if [[ "$name" =~ ^[0-9]+[a-zA-Z]+$ ]]; then
+    return 1 # a duration such as 1h or 30min
+  fi
+  if [[ "$name" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+    return 1 # an ISO date
+  fi
+  return 0
+}
+
+# Whether every interval of the session now carries exactly this note.
+#
+# `timew annotate` reads the words of an annotation as dates wherever it can,
+# just as `timew tag` does -- but a note swallowed that way exits 0 and REMOVES
+# the annotation ("daily", "today", "604", "1h", "sow", ... all behave this
+# way), so the exit status cannot detect it. Reading the note back covers that
+# whole class without reimplementing timewarrior's date grammar.
+#
+# Under pipefail a failing `timew export` or `jq` becomes the status of the
+# pipeline, so the caller can tell "the note is not there" from "could not
+# look" -- the two call for different messages.
+note_was_stored() {
+  local started_at="$1" note="$2"
+  timew export "$started_at" - now | jq -e \
+    --arg format "$TIMEW_TIMESTAMP_FORMAT" \
+    --arg note "$note" \
+    --argjson from "$(epoch_of_local_timestamp "$started_at")" \
+    "$JQ_DURATION_PRELUDE$JQ_SESSION_INTERVALS_PRELUDE"'
+      [ session_intervals | .annotation // "" ]
+      | if length == 0 then false else all(. == $note) end' >/dev/null
+}
+
+# The status jq -e exits with when its result is false, as opposed to any other
+# nonzero status, which means the read-back itself could not be carried out.
+readonly NOTE_IS_ABSENT=1
+
+# Annotate the given intervals and confirm the note really landed.
+apply_note() {
+  local started_at="$1" note="$2"
+  shift 2
+  if ! timew annotate "$@" "$note" >/dev/null; then
+    FINISH_ERROR='timewarrior refused the note, nothing was changed'
+    return 1
+  fi
+  local status=0
+  note_was_stored "$started_at" "$note" || status=$?
+  if [ "$status" -eq "$NOTE_IS_ABSENT" ]; then
+    FINISH_ERROR="timewarrior reads \"$note\" as a date and dropped it instead of storing it; nothing was named, press ^f again with a word added to the note"
+    return 1
+  fi
+  if [ "$status" -ne 0 ]; then
+    FINISH_ERROR='the note could not be read back, so nothing was named'
+    return 1
+  fi
+  return 0
+}
+
+# Stamp the name and note onto the session's intervals. The note goes on first
+# on purpose: if timewarrior then rejects the name, the text the user typed is
+# already saved and the intervals are still untagged, so pressing ^f again with
+# a different name picks up exactly where this left off.
+apply_name_and_note() {
+  local started_at="$1" name="$2" note="$3" id_lines
+  if ! id_lines="$(session_interval_ids "$started_at")"; then
+    FINISH_ERROR='timewarrior export failed, nothing was changed'
+    return 1
+  fi
+  local ids=()
+  if [ -n "$id_lines" ]; then
+    mapfile -t ids <<<"$id_lines"
+  fi
+  if [ "${#ids[@]}" -eq 0 ]; then
+    # Nothing was tracked, or every interval is already named. With nothing
+    # typed there is nothing to lose, but otherwise the name and note have
+    # nowhere to go, and dropping them without a word is the one thing this
+    # path must not do.
+    if [ -z "$name" ] && [ -z "$note" ]; then
+      return 0
+    fi
+    FINISH_ERROR="this session has no interval of its own left to name -- its time was never tracked, or is already tagged; nothing was changed. Your text: \"$name\" / \"$note\""
+    return 1
+  fi
+  if [ -n "$note" ] && ! apply_note "$started_at" "$note" "${ids[@]}"; then
+    return 1
+  fi
+  if [ -z "$name" ]; then
+    return 0
+  fi
+  if ! name_is_taggable "$name"; then
+    FINISH_ERROR="timewarrior reads \"$name\" as a date, not a name; your note is saved, press ^f again with a word added to it"
+    return 1
+  fi
+  # stderr is dropped because the condition is reported through FINISH_ERROR
+  # instead; letting timewarrior write over the popup would only hide it.
+  if ! timew tag "${ids[@]}" "$name" >/dev/null 2>&1; then
+    FINISH_ERROR="timewarrior will not accept \"$name\" as a name; your note is saved, press ^f again with another name"
+    return 1
+  fi
+  return 0
+}
+
+# Close the session: stop the clock, then stamp the name and note onto every
+# interval the session covered. An empty name leaves the intervals untagged
+# rather than aborting; an empty note simply records no annotation.
+#
+# Returns nonzero with a reason in FINISH_ERROR when the session could not be
+# closed, leaving it open and re-finishable rather than half-written.
+session_finish() {
+  local name="$1" note="$2" started_at
+  FINISH_ERROR=''
+  if ! session_is_open && ! timer_is_active; then
+    return 0
+  fi
+  # Before stopping: once the interval closes there is no dom.active.start for
+  # the no-state-file case to fall back on.
+  started_at="$(session_started_at)"
+  if [ -z "$started_at" ]; then
+    FINISH_ERROR='cannot tell when this session started, nothing was changed'
+    return 1
+  fi
+  if ! timestamp_is_parsable "$started_at"; then
+    FINISH_ERROR="the session file holds \"$started_at\" instead of a timestamp, nothing was changed -- delete $STATE_FILE to start over"
+    return 1
+  fi
+  if ! session_age_is_within_limit "$started_at"; then
+    FINISH_ERROR="this session has been open since $started_at, over the ${MAX_SESSION_AGE_HOURS}h limit; nothing was changed -- name it with timew, then delete $STATE_FILE. Your text: \"$name\" / \"$note\""
+    return 1
+  fi
+  if timer_is_active; then
+    stop_or_discard_active_interval
+  fi
+  if ! apply_name_and_note "$started_at" "$name" "$note"; then
+    return 1
+  fi
+  rm -f "$STATE_FILE"
+}
+
+format_hms() {
+  local total="$1"
+  if [ -z "$total" ]; then
+    printf '%s' "$DURATION_UNAVAILABLE"
+    return 0
+  fi
+  printf '%d:%02d:%02d' \
+    "$((total / SECONDS_PER_HOUR))" \
+    "$((total % SECONDS_PER_HOUR / SECONDS_PER_MINUTE))" \
+    "$((total % SECONDS_PER_MINUTE))"
+}
+
+format_hm() {
+  local total="$1"
+  if [ -z "$total" ]; then
+    printf '%s' "$DURATION_UNAVAILABLE"
+    return 0
+  fi
+  printf '%d:%02d' \
+    "$((total / SECONDS_PER_HOUR))" \
+    "$((total % SECONDS_PER_HOUR / SECONDS_PER_MINUTE))"
+}
+
+# Seconds tracked in the window from <timestamp> to now, with every interval
+# clipped to that window. An interval that is still open is exported without an
+# end, and counts up to now. Returns nonzero when timewarrior fails, so that a
+# failed export cannot be mistaken for an idle day.
+tracked_seconds_since() {
+  local since="$1" exported
+  if ! exported="$(timew export "$since" - now)"; then
+    return 1
+  fi
+  printf '%s' "$exported" | jq -r \
+    --arg format "$TIMEW_TIMESTAMP_FORMAT" \
+    --argjson from "$(epoch_of_local_timestamp "$since")" \
+    --argjson to "$(date '+%s')" \
+    "$JQ_DURATION_PRELUDE"'
+      [ .[] | clipped($from; $to) ] | add // 0'
+}
+
+session_elapsed_seconds() {
+  local started_at
+  started_at="$(session_started_at)"
+  if [ -z "$started_at" ]; then
+    echo 0
+    return 0
+  fi
+  tracked_seconds_since "$started_at"
+}
+
+today_total_seconds() {
+  tracked_seconds_since "$(start_of_today)"
+}
+
+# Today's intervals as <seconds>\t<tag>\t<note>, grouped by tag so a paused and
+# resumed session is one row, most recently touched group first. Every interval
+# is clipped to today and the open one is included, so the rows always sum to
+# today_total_seconds.
+today_rows() {
+  local since exported
+  since="$(start_of_today)"
+  if ! exported="$(timew export "$since" - now)"; then
+    return 1
+  fi
+  printf '%s' "$exported" | jq -r \
+    --arg format "$TIMEW_TIMESTAMP_FORMAT" \
+    --argjson from "$(epoch_of_local_timestamp "$since")" \
+    --argjson to "$(date '+%s')" \
+    "$JQ_DURATION_PRELUDE"'
+      group_by((.tags // []) | join(" "))
+      | map({
+          tag: ((.[0].tags // []) | join(" ")),
+          seconds: (map(clipped($from; $to)) | add),
+          note: ([ .[] | .annotation // empty ] | last // ""),
+          last: (map([ends_at, $to] | min) | max)
+        })
+      | sort_by(-.last)
+      | .[]
+      | [ (.seconds | tostring), .tag, .note ]
+      | @tsv'
+}
+
+toggle_hint() {
+  case "$1" in
+    idle) echo start ;;
+    running) echo pause ;;
+    paused) echo resume ;;
+  esac
+}
+
+# Queue a one-shot notice for the next render.
+#
+# MESSAGE is a global that render clears after showing it, so render MUST be
+# called directly -- never as `$(render)`. A command substitution runs it in a
+# subshell, where the clear cannot reach this shell and the notice would stick
+# on screen forever. The same rule applies to notify's callers: anything that
+# notifies has to run in this shell too.
+notify() {
+  MESSAGE="$1"
+}
+
+render_status_line() {
+  local state="$1" elapsed="$2"
+  case "$state" in
+    running) printf '  ● %s   running\n' "$(format_hms "$elapsed")" ;;
+    paused) printf '  ⏸ %s   paused\n' "$(format_hms "$elapsed")" ;;
+    idle) printf '  ○ —   idle\n' ;;
+  esac
+}
+
+# Left-pad to a width in CHARACTERS. printf's %-*s pads by bytes, which shifts
+# the note column of any row whose label holds a multi-byte character.
+pad_to_width() {
+  local text="$1" width="$2" length="${#1}"
+  printf '%s' "$text"
+  if [ "$length" -lt "$width" ]; then
+    printf '%*s' "$((width - length))" ''
+  fi
+}
+
+render_today_row() {
+  local seconds="$1" tag="$2" note="$3"
+  printf '  %*s  %s %s\n' \
+    "$ROW_DURATION_WIDTH" "$(format_hm "$seconds")" \
+    "$(pad_to_width "${tag:-$UNTAGGED_LABEL}" "$ROW_LABEL_WIDTH")" "$note"
+}
+
+# At most MAX_TODAY_ROWS rows, so that the key hints stay inside the popup on a
+# busy day; the overflow is counted on a line of its own.
+render_today() {
+  local total
+  if total="$(today_total_seconds)"; then
+    printf '  today  %s\n\n' "$(format_hm "$total")"
+  else
+    printf '  today  %s\n\n' "$DURATION_UNAVAILABLE"
+    notify 'timewarrior export failed'
+  fi
+
+  local seconds tag note shown=0 hidden=0
+  while IFS=$'\t' read -r seconds tag note; do
+    if [ "$shown" -lt "$MAX_TODAY_ROWS" ]; then
+      render_today_row "$seconds" "$tag" "$note"
+      shown=$((shown + 1))
+    else
+      hidden=$((hidden + 1))
+    fi
+  done < <(today_rows)
+  if [ "$hidden" -gt 0 ]; then
+    printf '  ... and %d more (timew summary today)\n' "$hidden"
+  fi
+}
+
+# Writes the whole screen to stdout. Call it directly: see notify.
+render() {
+  local state elapsed
+  state="$(session_state)"
+  if ! elapsed="$(session_elapsed_seconds)"; then
+    elapsed=''
+    notify 'timewarrior export failed'
+  fi
+  printf '\n'
+  render_status_line "$state" "$elapsed"
+  printf '\n'
+  render_today
+  if [ -n "$MESSAGE" ]; then
+    printf '\n  %s\n' "$MESSAGE"
+    MESSAGE=''
+  fi
+  printf '\n  ^s %s   ^f finish   q quit\n' "$(toggle_hint "$state")"
+}
+
+# THE RULE for every terminal control sequence below: anything written by a
+# helper whose stdout a caller may capture goes to $TERMINAL, never to stdout.
+# prompt_line is captured with $(...), so an escape printed on its stdout is
+# appended to whatever the user typed -- which is how every tag and note once
+# ended up prefixed with raw cursor escapes, and how an empty answer came back
+# looking non-empty. The one exception is main's own screen output: its clear
+# and render's content must share a single file descriptor or they could be
+# reordered, and for main stdout IS the terminal.
+enter_raw_mode() {
+  # Ctrl-S is XOFF terminal flow control, so without -ixon the keypress never
+  # reaches this script at all.
+  stty -echo -icanon -ixon
+  printf '\033[?25l' >>"$TERMINAL"
+}
+
+leave_raw_mode() {
+  printf '\033[?25h' >>"$TERMINAL"
+  if [ -n "$SAVED_STTY" ]; then
+    stty "$SAVED_STTY"
+  fi
+}
+
+# Home the cursor and clear. Deliberately on stdout -- see the rule above.
+clear_screen() {
+  printf '\033[H\033[2J'
+}
+
+# Ask one question on the terminal, with echo and line editing restored. Its
+# stdout is exactly the answer and nothing else.
+prompt_line() {
+  local label="$1" answer=''
+  leave_raw_mode
+  printf '\n  %s' "$label" >>"$TERMINAL"
+  IFS= read -r answer <"$TERMINAL" || answer=''
+  enter_raw_mode
+  printf '%s' "$answer"
+}
+
+# Runs in the current shell so that notify's one-shot MESSAGE survives.
+finish_interactively() {
+  if ! session_is_open && ! timer_is_active; then
+    notify 'nothing to finish'
+    return 0
+  fi
+  local name note
+  name="$(prompt_line 'what was it?  ')"
+  note="$(prompt_line 'note (optional)  ')"
+  if ! session_finish "$name" "$note"; then
+    notify "$FINISH_ERROR"
+  fi
+}
+
+main() {
+  SAVED_STTY="$(stty -g)"
+  trap 'leave_raw_mode; printf "\n" >>"$TERMINAL"' EXIT
+  enter_raw_mode
+
+  local key
+  while :; do
+    clear_screen
+    render
+    key=''
+    read -rsn1 -t "$REDRAW_INTERVAL_SECONDS" key || true
+    case "$key" in
+      "$KEY_TOGGLE") session_toggle ;;
+      "$KEY_FINISH") finish_interactively ;;
+      q | "$KEY_ESCAPE") return 0 ;;
+    esac
+  done
+}
+
+# Run the loop only when executed; timer-test sources this file.
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  main "$@"
+fi

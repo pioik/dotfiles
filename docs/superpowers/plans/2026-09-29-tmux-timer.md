@@ -54,7 +54,7 @@ Functions stay under ~40 lines each.
 
 **Interfaces:**
 - Consumes: nothing.
-- Produces: `timer_is_active()` → exit 0 when timewarrior is tracking. `session_is_open()` → exit 0 when the state file exists. `session_state()` → prints `idle`|`running`|`paused`. `session_started_at()` → prints the session's ISO start timestamp. `session_start()`, `session_pause()`, `session_resume()`, `session_toggle()` → no output. Globals `STATE_DIR`, `STATE_FILE`.
+- Produces: `timer_is_active()` → exit 0 when timewarrior is tracking. `session_is_open()` → exit 0 when the state file exists. `session_state()` → prints `idle`|`running`|`paused`. `session_started_at()` → prints the session's ISO start timestamp. `stop_or_discard_active_interval()` → closes the active interval, discarding it if it is sub-second. `session_start()`, `session_pause()`, `session_resume()`, `session_toggle()` → no output. Globals `STATE_DIR`, `STATE_FILE`.
 
 - [ ] **Step 1: Write the failing test**
 
@@ -157,9 +157,24 @@ test_pause_keeps_session_open() {
     'pause preserves the session start timestamp'
 }
 
+# Starting and pausing within one second is a double-tap of ^s. Timewarrior
+# cannot stop a zero-length interval, so it must be discarded -- otherwise the
+# script aborts and leaves the clock running.
+test_pause_discards_a_sub_second_interval() {
+  reset_tracking
+  session_start
+  session_pause
+  assert_equal paused "$(session_state)" 'a sub-second pause still pauses'
+  assert_equal open "$(session_is_open && echo open || echo closed)" \
+    'a sub-second pause leaves the session open'
+  assert_equal '' "$(timew export | jq -r '.[].id')" \
+    'the sub-second interval is discarded, not recorded'
+}
+
 run_suite() {
   test_state_machine
   test_pause_keeps_session_open
+  test_pause_discards_a_sub_second_interval
 }
 
 run_suite
@@ -234,8 +249,20 @@ session_start() {
   timew get dom.active.start >"$STATE_FILE"
 }
 
-session_pause() {
+# Timewarrior refuses an end equal to the start, so an interval closed in the
+# same second it opened cannot be stopped -- it is discarded instead. It
+# carries no information, and without this a double-tap of ^s would abort the
+# script while leaving the clock running.
+stop_or_discard_active_interval() {
+  if [ "$(timew get dom.active.start)" = "$(date '+%Y-%m-%dT%H:%M:%S')" ]; then
+    timew cancel >/dev/null
+    return 0
+  fi
   timew stop >/dev/null
+}
+
+session_pause() {
+  stop_or_discard_active_interval
 }
 
 session_resume() {
@@ -257,7 +284,7 @@ session_toggle() {
 ./bin/timer-test
 ```
 
-Expected: PASS — `6 checks, 0 failures`.
+Expected: PASS — `9 checks, 0 failures`.
 
 - [ ] **Step 5: Commit**
 
@@ -283,7 +310,7 @@ MSG
 - Modify: `bin/timer-test` (add tests, register them in `run_suite`)
 
 **Interfaces:**
-- Consumes: `timer_is_active`, `session_is_open`, `session_started_at`, `session_start`, `session_pause`, `session_resume` from Task 1.
+- Consumes: `timer_is_active`, `session_is_open`, `session_started_at`, `stop_or_discard_active_interval`, `session_start`, `session_pause`, `session_resume` from Task 1.
 - Produces: `session_interval_ids()` → prints one `@<id>` per line. `session_finish "<name>" "<note>"` → tags and annotates every interval of the session and removes the state file.
 
 - [ ] **Step 1: Write the failing tests**
@@ -300,11 +327,27 @@ tracked_annotations() {
   timew export | jq -r '.[] | (.annotation // "")'
 }
 
+# A closed session of two intervals, plus the state file that covers them.
+# Built with `timew track` rather than live start/pause/resume: intervals
+# opened and closed within one second are discarded, so a live session would
+# leave nothing to tag.
+given_a_two_interval_session() {
+  timew track "$(today_at 0 5)" - "$(today_at 0 6)" >/dev/null
+  timew track "$(today_at 0 8)" - "$(today_at 0 9)" >/dev/null
+  mkdir -p "$STATE_DIR"
+  today_at 0 4 >"$STATE_FILE"
+}
+
+given_a_one_interval_session() {
+  timew track "$(today_at 0 5)" - "$(today_at 0 6)" >/dev/null
+  mkdir -p "$STATE_DIR"
+  today_at 0 4 >"$STATE_FILE"
+}
+
 test_finish_tags_every_interval_of_the_session() {
   reset_tracking
-  session_start
-  session_pause
-  session_resume
+  skip_unless_clock_past_fixtures 'finish tags every interval' || return 0
+  given_a_two_interval_session
   session_finish 'CN-604 review' 'reviewed the batch import MR'
 
   assert_equal idle "$(session_state)" 'finish closes the session'
@@ -317,7 +360,8 @@ reviewed the batch import MR' "$(tracked_annotations)" \
 
 test_finish_with_empty_name_leaves_intervals_untagged() {
   reset_tracking
-  session_start
+  skip_unless_clock_past_fixtures 'finish with an empty name' || return 0
+  given_a_one_interval_session
   session_finish '' 'just a note'
 
   assert_equal idle "$(session_state)" 'finish with an empty name still closes'
@@ -328,7 +372,8 @@ test_finish_with_empty_name_leaves_intervals_untagged() {
 
 test_finish_with_empty_note_skips_the_annotation() {
   reset_tracking
-  session_start
+  skip_unless_clock_past_fixtures 'finish with an empty note' || return 0
+  given_a_one_interval_session
   session_finish standup ''
 
   assert_equal standup "$(tracked_tags)" 'the tag is still applied'
@@ -344,9 +389,12 @@ test_finish_without_a_session_is_a_no_op() {
 
 test_finish_only_touches_the_current_session() {
   reset_tracking
-  session_start
+  skip_unless_clock_past_fixtures 'finish only touches the current session' || return 0
+  given_a_one_interval_session
   session_finish 'first task' 'first note'
-  session_start
+
+  timew track "$(today_at 0 20)" - "$(today_at 0 21)" >/dev/null
+  today_at 0 19 >"$STATE_FILE"
   session_finish 'second task' 'second note'
 
   assert_equal 'first task
@@ -360,6 +408,7 @@ Replace `run_suite` with:
 run_suite() {
   test_state_machine
   test_pause_keeps_session_open
+  test_pause_discards_a_sub_second_interval
   test_finish_tags_every_interval_of_the_session
   test_finish_with_empty_name_leaves_intervals_untagged
   test_finish_with_empty_note_skips_the_annotation
@@ -397,7 +446,7 @@ session_finish() {
     return 0
   fi
   if timer_is_active; then
-    timew stop >/dev/null
+    stop_or_discard_active_interval
   fi
 
   local ids=()
@@ -421,7 +470,7 @@ session_finish() {
 ./bin/timer-test
 ```
 
-Expected: PASS — `17 checks, 0 failures`.
+Expected: PASS — `20 checks, 0 failures`.
 
 - [ ] **Step 5: Commit**
 
@@ -603,7 +652,7 @@ today_rows() {
 ./bin/timer-test
 ```
 
-Expected: PASS — `28 checks, 0 failures`.
+Expected: PASS — `31 checks, 0 failures`.
 
 - [ ] **Step 5: Commit**
 
@@ -679,14 +728,19 @@ test_render_shows_a_running_session_and_todays_rows() {
 test_notify_message_shows_once() {
   reset_tracking
   notify 'nothing to finish'
-  local first second
-  first="$(render)"
-  second="$(render)"
+  # Capture render by REDIRECT, never by command substitution: `$(render)`
+  # runs render in a subshell, where its one-shot clear of MESSAGE cannot
+  # reach this shell, and the second assertion would fail for that reason
+  # alone. A redirect keeps render in the current shell, which is also how
+  # the real loop calls it.
+  local screen="$TEST_ROOT/screen.txt"
+  render >"$screen"
   assert_equal yes \
-    "$(case "$first" in *"nothing to finish"*) echo yes ;; *) echo no ;; esac)" \
+    "$(case "$(cat "$screen")" in *"nothing to finish"*) echo yes ;; *) echo no ;; esac)" \
     'a notice appears on the next render'
+  render >"$screen"
   assert_equal no \
-    "$(case "$second" in *"nothing to finish"*) echo yes ;; *) echo no ;; esac)" \
+    "$(case "$(cat "$screen")" in *"nothing to finish"*) echo yes ;; *) echo no ;; esac)" \
     'a notice is cleared after being shown'
 }
 ```
@@ -702,6 +756,12 @@ Register them in `run_suite`, after the existing entries:
 
 `render` calls no terminal-control escapes itself (clearing the screen is the
 loop's job), which is what makes it testable by capturing its stdout.
+
+The one-shot notice stays an ordinary shell variable — it is transient UI
+state, and persisting it to a file would leave a stale notice on disk after a
+crash or a closed popup, to be shown on the next launch. `main` calls `render`
+directly, so the in-render clear works in production; only a test that captures
+render in a subshell would miss it, which is why the test above redirects.
 
 - [ ] **Step 2: Run the tests to verify they fail**
 
@@ -843,7 +903,7 @@ fi
 ./bin/timer-test
 ```
 
-Expected: PASS — `39 checks, 0 failures`.
+Expected: PASS — `42 checks, 0 failures`.
 
 - [ ] **Step 5: Check the script for shell issues**
 
@@ -885,12 +945,24 @@ MSG
 ### Task 5: Bind it in tmux and retire the old scripts
 
 **Files:**
-- Modify: `.config/tmux/tmux.conf:77-78`
+- Modify: `.config/tmux/tmux.conf` (the `bind-key t` block)
 - Modify: `docs/superpowers/specs/2026-09-29-tmux-timer-design.md`
 
 **Interfaces:**
 - Consumes: `bin/timer` from Task 4.
 - Produces: nothing for later tasks.
+
+**Sequencing - read this first.** `~/.config/tmux` is a symlink to
+`../dotfiles/.config/tmux` and `~/bin` is a symlink to `dotfiles/bin`, both
+pointing at the MAIN checkout. This task runs in a worktree, so its edits do
+not reach the live environment until the branch is merged. Reloading tmux from
+here would re-read the main checkout's config, which still points at `tt`, and
+a binding to `~/bin/timer` would dangle because that file does not exist in
+main yet.
+
+So this task makes **repository changes only**. The live-environment steps are
+deferred to after the merge and listed at the end of this task under
+"Post-merge steps". Do not run them from the worktree.
 
 - [ ] **Step 1: Replace the binding**
 
@@ -908,74 +980,100 @@ become:
 bind-key t display-popup -E -w 60 -h 20 "~/bin/timer"
 ```
 
-- [ ] **Step 2: Reload tmux and verify the binding**
+Change nothing else in the file.
+
+- [ ] **Step 2: Verify the edit**
 
 ```bash
-tmux source-file ~/.config/tmux/tmux.conf
-tmux list-keys -T prefix | grep ' t '
+grep -n "bind-key t" .config/tmux/tmux.conf
 ```
 
-Expected: the `display-popup` line pointing at `~/bin/timer`, with no
-remaining reference to `tt`.
-
-- [ ] **Step 3: Unstow the old scripts**
+Expected: one line, binding `t` to `display-popup` against `~/bin/timer`.
 
 ```bash
-cd ~/Scripts/timetrack
-stow -D .
+grep -n "local/bin/tt" .config/tmux/tmux.conf
 ```
 
-- [ ] **Step 4: Verify they left the PATH**
+Expected: no matches - no reference to the old script remains.
+
+- [ ] **Step 3: Check the config parses**
+
+tmux can validate a config without touching the running server by loading it
+into a throwaway, detached server on its own socket:
 
 ```bash
-ls -l ~/.local/bin/tt ~/.local/bin/tt-tickets ~/.local/bin/tt-worklog
+tmux -L timer-syntax-check -f .config/tmux/tmux.conf new-session -d
 ```
 
-Expected: `No such file or directory` for all three. The `~/Scripts/timetrack`
-repo itself must still exist and be unmodified — confirm with:
+Expected: no "syntax error" or "unknown command" output. Then kill it:
 
 ```bash
-cd ~/Scripts/timetrack
-git status --short
+tmux -L timer-syntax-check kill-server
 ```
 
-Expected: empty output.
+If the first command fails for an environment reason unrelated to the config,
+say so in your report and move on. Do NOT run `source-file` against the real
+server as a substitute - that would apply the main checkout's stale config.
 
-- [ ] **Step 5: Confirm the old tracked time is still readable**
-
-```bash
-timew summary :week
-```
-
-Expected: intervals recorded by `tt` are still listed — the two tools share
-one timewarrior database, and nothing in this plan rewrites history.
-
-- [ ] **Step 6: Record the retirement in the spec**
+- [ ] **Step 4: Record the deferred retirement in the spec**
 
 In `docs/superpowers/specs/2026-09-29-tmux-timer-design.md`, under
-"Retiring the old scripts", append:
+"Retiring the old scripts", append exactly:
 
 ```markdown
-Both steps were carried out on 2026-09-29. `tt`, `tt-tickets` and
-`tt-worklog` are off `PATH`; re-stowing `~/Scripts/timetrack` brings them
-back.
+Both steps are deferred until this branch is merged, because `~/.config/tmux`
+and `~/bin` are symlinks into the main checkout: the new binding only becomes
+live, and `~/bin/timer` only exists, once `feat/timer-tmux-popup` lands on
+`main`. Re-stowing `~/Scripts/timetrack` brings `tt` back at any time.
 ```
 
-- [ ] **Step 7: Run the suite once more and commit**
+- [ ] **Step 5: Run the suite and commit**
+
+The suite is untouched by this task, but confirm it still passes:
 
 ```bash
 ./bin/timer-test
+```
+
+Expected: `42 checks, 0 failures`.
+
+```bash
 git add .config/tmux/tmux.conf docs/superpowers/specs/2026-09-29-tmux-timer-design.md
+```
+
+```bash
 git commit -m "$(cat <<'MSG'
 feat(tmux): bind prefix t to the timer popup
 
-Replaces the Jira-coupled tt popup. The tt scripts are unstowed from PATH;
-their repo and the shared timewarrior data are left untouched.
+Replaces the Jira-coupled tt popup. Retiring the tt scripts from PATH is
+deferred to the merge, since ~/.config/tmux and ~/bin link into the main
+checkout.
 
 Co-Authored-By: Claude Opus 5 (1M context) <noreply@anthropic.com>
 MSG
 )"
 ```
+
+#### Post-merge steps
+
+These touch the live environment and must NOT be run from the worktree. They
+are for the controller or the user after the branch lands on `main`.
+
+1. Reload tmux so the new binding takes effect:
+   `tmux source-file ~/.config/tmux/tmux.conf`
+2. Confirm the binding resolves and the script is in place:
+   `tmux list-keys -T prefix` and `ls -l ~/bin/timer`
+3. Take the old scripts off `PATH`: `cd ~/Scripts/timetrack` then `stow -D .`
+4. Verify they are gone, and that the timetrack repo itself is unmodified:
+   `ls -l ~/.local/bin/tt ~/.local/bin/tt-tickets ~/.local/bin/tt-worklog`
+   (expect "No such file or directory" for all three), and a clean
+   `status --short` in `~/Scripts/timetrack`.
+5. Confirm the old tracked time is still readable - the two tools share one
+   timewarrior database and nothing here rewrites history: `timew summary :week`
+6. Drive the popup by hand, the check no agent can perform: press `prefix t`,
+   confirm the elapsed figure ticks once a second, that `^s` starts, pauses and
+   resumes, that `^f` asks both questions and the row then appears under today
+   with its note, and that `q` leaves a running timer running.
 
 ---
 
