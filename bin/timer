@@ -16,6 +16,13 @@ set -euo pipefail
 STATE_DIR="${TIMER_STATE_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/timer}"
 STATE_FILE="$STATE_DIR/session"
 
+readonly SECONDS_PER_HOUR=3600
+readonly SECONDS_PER_MINUTE=60
+
+# timew export writes timestamps as 20260929T063758Z, which jq's fromdate
+# cannot read, so every duration goes through strptime with this format.
+readonly TIMEW_TIMESTAMP_FORMAT='%Y%m%dT%H%M%SZ'
+
 timer_is_active() {
   [ "$(timew get dom.active)" = "1" ]
 }
@@ -110,4 +117,62 @@ session_finish() {
   fi
 
   rm -f "$STATE_FILE"
+}
+
+format_hms() {
+  local total="$1"
+  printf '%d:%02d:%02d' \
+    "$((total / SECONDS_PER_HOUR))" \
+    "$((total % SECONDS_PER_HOUR / SECONDS_PER_MINUTE))" \
+    "$((total % SECONDS_PER_MINUTE))"
+}
+
+format_hm() {
+  local total="$1"
+  printf '%d:%02d' \
+    "$((total / SECONDS_PER_HOUR))" \
+    "$((total % SECONDS_PER_HOUR / SECONDS_PER_MINUTE))"
+}
+
+# Seconds tracked between <timestamp> and now. An interval that is still open
+# is exported without an end, and counts up to now.
+tracked_seconds_since() {
+  local since="$1"
+  timew export "$since" - now | jq -r \
+    --arg format "$TIMEW_TIMESTAMP_FORMAT" '
+      def secs: strptime($format) | mktime;
+      [ .[] | ((.end // (now | strftime($format))) | secs) - (.start | secs) ]
+      | add // 0'
+}
+
+session_elapsed_seconds() {
+  if ! session_is_open && ! timer_is_active; then
+    echo 0
+    return 0
+  fi
+  tracked_seconds_since "$(session_started_at)"
+}
+
+today_total_seconds() {
+  tracked_seconds_since today
+}
+
+# Today's closed intervals as <seconds>\t<tag>\t<note>, grouped by tag so a
+# paused and resumed session is one row, most recently touched group first.
+today_rows() {
+  timew export today - now | jq -r \
+    --arg format "$TIMEW_TIMESTAMP_FORMAT" '
+      def secs: strptime($format) | mktime;
+      [ .[] | select(.end) ]
+      | group_by((.tags // []) | join(" "))
+      | map({
+          tag: ((.[0].tags // []) | join(" ")),
+          seconds: (map((.end | secs) - (.start | secs)) | add),
+          note: ([ .[] | .annotation // empty ] | last // ""),
+          last: (map(.end | secs) | max)
+        })
+      | sort_by(-.last)
+      | .[]
+      | [ (.seconds | tostring), .tag, .note ]
+      | @tsv'
 }

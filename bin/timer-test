@@ -191,6 +191,50 @@ test_finish_only_touches_the_current_session() {
 second task' "$(tracked_tags)" 'each session keeps its own tag'
 }
 
+test_duration_formatting() {
+  assert_equal '0:00:00' "$(format_hms 0)" 'format_hms zero'
+  assert_equal '0:23:14' "$(format_hms 1394)" 'format_hms under an hour'
+  assert_equal '3:04:05' "$(format_hms 11045)" 'format_hms pads minutes'
+  assert_equal '0:00' "$(format_hm 0)" 'format_hm zero'
+  assert_equal '3:41' "$(format_hm 13260)" 'format_hm hours and minutes'
+  assert_equal '18:07' "$(format_hm 65220)" 'format_hm past ten hours'
+}
+
+test_elapsed_is_zero_when_idle() {
+  reset_tracking
+  assert_equal 0 "$(session_elapsed_seconds)" 'no session means no elapsed time'
+}
+
+test_elapsed_sums_across_pauses() {
+  reset_tracking
+  skip_unless_clock_past_fixtures 'elapsed sums across pauses' || return 0
+  # Two one-minute intervals with a two-minute pause between them: one session.
+  timew track "$(today_at 0 5)" - "$(today_at 0 6)" >/dev/null
+  timew track "$(today_at 0 8)" - "$(today_at 0 9)" >/dev/null
+  mkdir -p "$STATE_DIR"
+  today_at 0 4 >"$STATE_FILE"
+
+  assert_equal 120 "$(tracked_seconds_since "$(cat "$STATE_FILE")")" \
+    'tracked_seconds_since sums both intervals'
+  assert_equal 120 "$(session_elapsed_seconds)" \
+    'elapsed time survives a pause'
+}
+
+test_today_rows_group_by_tag() {
+  reset_tracking
+  skip_unless_clock_past_fixtures 'rows group by tag' || return 0
+  timew track "$(today_at 0 5)" - "$(today_at 0 35)" 'CN-604 review' >/dev/null
+  timew track "$(today_at 0 40)" - "$(today_at 0 50)" 'CN-604 review' >/dev/null
+  timew track "$(today_at 1 0)" - "$(today_at 1 5)" standup >/dev/null
+  # Ids rank by recency, so @2 is the later of the two CN-604 intervals.
+  timew annotate @2 'reviewed the batch import MR' >/dev/null
+
+  assert_equal '300	standup	
+2400	CN-604 review	reviewed the batch import MR' "$(today_rows)" \
+    'rows group by tag, newest group first'
+  assert_equal 2700 "$(today_total_seconds)" 'today total sums every interval'
+}
+
 run_suite() {
   test_state_machine
   test_pause_keeps_session_open
@@ -200,6 +244,10 @@ run_suite() {
   test_finish_with_empty_note_skips_the_annotation
   test_finish_without_a_session_is_a_no_op
   test_finish_only_touches_the_current_session
+  test_duration_formatting
+  test_elapsed_is_zero_when_idle
+  test_elapsed_sums_across_pauses
+  test_today_rows_group_by_tag
 }
 
 run_suite
