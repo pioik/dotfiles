@@ -135,12 +135,20 @@ session_start() {
   timew get dom.active.start >"$STATE_FILE"
 }
 
-# Timewarrior refuses an end equal to the start, so an interval closed in the
-# same second it opened cannot be stopped -- it is discarded instead. It
-# carries no information, and without this a double-tap of ^s would abort the
-# script while leaving the clock running.
+# Timewarrior refuses an end equal to the start, so an interval opened and
+# closed within the same second cannot be stopped. The decision lives in its
+# own predicate so it can be tested without racing the wall clock; the closing
+# time defaults to now for the single caller below.
+interval_is_sub_second() {
+  local started_at="$1" closing_at="${2:-$(now_local)}"
+  [ "$started_at" = "$closing_at" ]
+}
+
+# Close the active interval, discarding a sub-second one instead: it carries no
+# information, and without this a double-tap of ^s would abort the script while
+# leaving the clock running.
 stop_or_discard_active_interval() {
-  if [ "$(timew get dom.active.start)" = "$(now_local)" ]; then
+  if interval_is_sub_second "$(timew get dom.active.start)"; then
     timew cancel >/dev/null
     return 0
   fi
