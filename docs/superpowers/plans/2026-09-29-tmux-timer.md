@@ -945,12 +945,24 @@ MSG
 ### Task 5: Bind it in tmux and retire the old scripts
 
 **Files:**
-- Modify: `.config/tmux/tmux.conf:77-78`
+- Modify: `.config/tmux/tmux.conf` (the `bind-key t` block)
 - Modify: `docs/superpowers/specs/2026-09-29-tmux-timer-design.md`
 
 **Interfaces:**
 - Consumes: `bin/timer` from Task 4.
 - Produces: nothing for later tasks.
+
+**Sequencing - read this first.** `~/.config/tmux` is a symlink to
+`../dotfiles/.config/tmux` and `~/bin` is a symlink to `dotfiles/bin`, both
+pointing at the MAIN checkout. This task runs in a worktree, so its edits do
+not reach the live environment until the branch is merged. Reloading tmux from
+here would re-read the main checkout's config, which still points at `tt`, and
+a binding to `~/bin/timer` would dangle because that file does not exist in
+main yet.
+
+So this task makes **repository changes only**. The live-environment steps are
+deferred to after the merge and listed at the end of this task under
+"Post-merge steps". Do not run them from the worktree.
 
 - [ ] **Step 1: Replace the binding**
 
@@ -968,80 +980,100 @@ become:
 bind-key t display-popup -E -w 60 -h 20 "~/bin/timer"
 ```
 
-- [ ] **Step 2: Reload tmux and verify the binding**
+Change nothing else in the file.
 
-Run each as a separate command (the global instructions forbid piping
-commands together):
-
-```bash
-tmux source-file ~/.config/tmux/tmux.conf
-```
+- [ ] **Step 2: Verify the edit**
 
 ```bash
-tmux list-keys -T prefix
+grep -n "bind-key t" .config/tmux/tmux.conf
 ```
 
-Expected: among the listed keys, `t` runs `display-popup` against
-`~/bin/timer`, with no remaining reference to `tt`.
-
-- [ ] **Step 3: Unstow the old scripts**
+Expected: one line, binding `t` to `display-popup` against `~/bin/timer`.
 
 ```bash
-cd ~/Scripts/timetrack
-stow -D .
+grep -n "local/bin/tt" .config/tmux/tmux.conf
 ```
 
-- [ ] **Step 4: Verify they left the PATH**
+Expected: no matches - no reference to the old script remains.
+
+- [ ] **Step 3: Check the config parses**
+
+tmux can validate a config without touching the running server by loading it
+into a throwaway, detached server on its own socket:
 
 ```bash
-ls -l ~/.local/bin/tt ~/.local/bin/tt-tickets ~/.local/bin/tt-worklog
+tmux -L timer-syntax-check -f .config/tmux/tmux.conf new-session -d
 ```
 
-Expected: `No such file or directory` for all three. The `~/Scripts/timetrack`
-repo itself must still exist and be unmodified — confirm with:
+Expected: no "syntax error" or "unknown command" output. Then kill it:
 
 ```bash
-cd ~/Scripts/timetrack
-git status --short
+tmux -L timer-syntax-check kill-server
 ```
 
-Expected: empty output.
+If the first command fails for an environment reason unrelated to the config,
+say so in your report and move on. Do NOT run `source-file` against the real
+server as a substitute - that would apply the main checkout's stale config.
 
-- [ ] **Step 5: Confirm the old tracked time is still readable**
-
-```bash
-timew summary :week
-```
-
-Expected: intervals recorded by `tt` are still listed — the two tools share
-one timewarrior database, and nothing in this plan rewrites history.
-
-- [ ] **Step 6: Record the retirement in the spec**
+- [ ] **Step 4: Record the deferred retirement in the spec**
 
 In `docs/superpowers/specs/2026-09-29-tmux-timer-design.md`, under
-"Retiring the old scripts", append:
+"Retiring the old scripts", append exactly:
 
 ```markdown
-Both steps were carried out on 2026-10-02. `tt`, `tt-tickets` and
-`tt-worklog` are off `PATH`; re-stowing `~/Scripts/timetrack` brings them
-back.
+Both steps are deferred until this branch is merged, because `~/.config/tmux`
+and `~/bin` are symlinks into the main checkout: the new binding only becomes
+live, and `~/bin/timer` only exists, once `feat/timer-tmux-popup` lands on
+`main`. Re-stowing `~/Scripts/timetrack` brings `tt` back at any time.
 ```
 
-- [ ] **Step 7: Run the suite once more and commit**
+- [ ] **Step 5: Run the suite and commit**
+
+The suite is untouched by this task, but confirm it still passes:
 
 ```bash
 ./bin/timer-test
+```
+
+Expected: `42 checks, 0 failures`.
+
+```bash
 git add .config/tmux/tmux.conf docs/superpowers/specs/2026-09-29-tmux-timer-design.md
+```
+
+```bash
 git commit -m "$(cat <<'MSG'
 feat(tmux): bind prefix t to the timer popup
 
-Replaces the Jira-coupled tt popup. The tt scripts are unstowed from PATH;
-their repo and the shared timewarrior data are left untouched.
+Replaces the Jira-coupled tt popup. Retiring the tt scripts from PATH is
+deferred to the merge, since ~/.config/tmux and ~/bin link into the main
+checkout.
 
 Co-Authored-By: Claude Opus 5 (1M context) <noreply@anthropic.com>
 MSG
 )"
 ```
+
+#### Post-merge steps
+
+These touch the live environment and must NOT be run from the worktree. They
+are for the controller or the user after the branch lands on `main`.
+
+1. Reload tmux so the new binding takes effect:
+   `tmux source-file ~/.config/tmux/tmux.conf`
+2. Confirm the binding resolves and the script is in place:
+   `tmux list-keys -T prefix` and `ls -l ~/bin/timer`
+3. Take the old scripts off `PATH`: `cd ~/Scripts/timetrack` then `stow -D .`
+4. Verify they are gone, and that the timetrack repo itself is unmodified:
+   `ls -l ~/.local/bin/tt ~/.local/bin/tt-tickets ~/.local/bin/tt-worklog`
+   (expect "No such file or directory" for all three), and a clean
+   `status --short` in `~/Scripts/timetrack`.
+5. Confirm the old tracked time is still readable - the two tools share one
+   timewarrior database and nothing here rewrites history: `timew summary :week`
+6. Drive the popup by hand, the check no agent can perform: press `prefix t`,
+   confirm the elapsed figure ticks once a second, that `^s` starts, pauses and
+   resumes, that `^f` asks both questions and the row then appears under today
+   with its note, and that `q` leaves a running timer running.
 
 ---
 
