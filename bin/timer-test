@@ -94,9 +94,24 @@ test_pause_keeps_session_open() {
     'pause preserves the session start timestamp'
 }
 
+# Starting and pausing within one second is a double-tap of ^s. Timewarrior
+# cannot stop a zero-length interval, so it must be discarded -- otherwise the
+# script aborts and leaves the clock running.
+test_pause_discards_a_sub_second_interval() {
+  reset_tracking
+  session_start
+  session_pause
+  assert_equal paused "$(session_state)" 'a sub-second pause still pauses'
+  assert_equal open "$(session_is_open && echo open || echo closed)" \
+    'a sub-second pause leaves the session open'
+  assert_equal '' "$(timew export | jq -r '.[].id')" \
+    'the sub-second interval is discarded, not recorded'
+}
+
 run_suite() {
   test_state_machine
   test_pause_keeps_session_open
+  test_pause_discards_a_sub_second_interval
 }
 
 run_suite
