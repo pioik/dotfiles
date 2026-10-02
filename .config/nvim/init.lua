@@ -210,37 +210,37 @@ vim.keymap.set('t', '<Esc><Esc>', '<C-\\><C-n>', { desc = 'Exit terminal mode' }
 -- vim.keymap.set("n", "<C-S-k>", "<C-w>K", { desc = "Move window to the upper" })
 
 -- Custom Keybinds
-vim.keymap.set('n', '<leader>ai', function()
-  -- Set mark 'p' at current position
-  vim.cmd 'normal! mp'
-
-  -- Use feedkeys to stay in insert mode
-  local ea_keys = vim.api.nvim_replace_termcodes('ea', true, false, true)
-  vim.api.nvim_feedkeys(ea_keys, 'n', false)
-
-  vim.defer_fn(function()
-    -- Now we should be in insert mode
-    local ctrl_space = vim.api.nvim_replace_termcodes('<C-Space>', true, false, true)
-    vim.api.nvim_feedkeys(ctrl_space, 'i', false)
-
-    vim.defer_fn(function()
-      local enter = vim.api.nvim_replace_termcodes('<C-y>', true, false, true)
-      vim.api.nvim_feedkeys(enter, 'i', false)
-
-      -- Return to normal mode
-      vim.defer_fn(function()
-        local esc = vim.api.nvim_replace_termcodes('<Esc>', true, false, true)
-        vim.api.nvim_feedkeys(esc, 'n', false)
-
-        -- Jump back to mark 'p' and delete it
-        vim.defer_fn(function()
-          vim.cmd 'normal! `p'
-          vim.cmd 'delmarks p'
-        end, 150)
-      end, 150)
-    end, 150)
-  end, 150)
-end, { desc = '[A]uto [I]mport' })
+-- vim.keymap.set('n', '<leader>ai', function()
+--   -- Set mark 'p' at current position
+--   vim.cmd 'normal! mp'
+--
+--   -- Use feedkeys to stay in insert mode
+--   local ea_keys = vim.api.nvim_replace_termcodes('ea', true, false, true)
+--   vim.api.nvim_feedkeys(ea_keys, 'n', false)
+--
+--   vim.defer_fn(function()
+--     -- Now we should be in insert mode
+--     local ctrl_space = vim.api.nvim_replace_termcodes('<C-Space>', true, false, true)
+--     vim.api.nvim_feedkeys(ctrl_space, 'i', false)
+--
+--     vim.defer_fn(function()
+--       local enter = vim.api.nvim_replace_termcodes('<C-y>', true, false, true)
+--       vim.api.nvim_feedkeys(enter, 'i', false)
+--
+--       -- Return to normal mode
+--       vim.defer_fn(function()
+--         local esc = vim.api.nvim_replace_termcodes('<Esc>', true, false, true)
+--         vim.api.nvim_feedkeys(esc, 'n', false)
+--
+--         -- Jump back to mark 'p' and delete it
+--         vim.defer_fn(function()
+--           vim.cmd 'normal! `p'
+--           vim.cmd 'delmarks p'
+--         end, 150)
+--       end, 150)
+--     end, 150)
+--   end, 150)
+-- end, { desc = '[A]uto [I]mport' })
 
 vim.keymap.set('n', '<leader>bd', ':bd<CR>', { desc = '[B]uffer [D]elete' })
 vim.keymap.set('n', '<leader>ba', ':%bd|e#|bd#<CR>', { desc = '[B]uffer delelte [All] but current' })
