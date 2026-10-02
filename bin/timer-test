@@ -456,6 +456,38 @@ test_today_rows_include_the_open_interval() {
     "today's rows sum to today's total while a session is running"
 }
 
+# More rows than fit in the popup would push the key-hint line out of view, so
+# the list is capped and the remainder counted.
+test_today_rows_are_capped_so_the_key_hints_stay_visible() {
+  reset_tracking
+  skip_unless_clock_past_fixtures 'rows are capped' || return 0
+  local overflow=2 index=0 minute=5
+  while [ "$index" -lt "$((MAX_TODAY_ROWS + overflow))" ]; do
+    timew track "$(today_at 0 "$minute")" - "$(today_at 0 "$((minute + 1))")" \
+      "tag-$index" >/dev/null
+    minute=$((minute + 2))
+    index=$((index + 1))
+  done
+
+  local screen="$TEST_ROOT/capped.txt"
+  render_today >"$screen"
+  assert_equal "$MAX_TODAY_ROWS" "$(grep -c 'tag-' "$screen")" \
+    'at most MAX_TODAY_ROWS rows are rendered'
+  assert_equal yes \
+    "$(grep -q "and $overflow more" "$screen" && echo yes || echo no)" \
+    'the rows left out are counted on screen'
+}
+
+# printf's %-*s pads by BYTES, so a label whose display width differs from its
+# byte count shifts the note column on that row only.
+test_row_labels_are_padded_by_column() {
+  assert_equal 1 "$(printf '%s' "$UNTAGGED_LABEL" | wc -c | tr -d ' ')" \
+    'the untagged label is one byte wide, so padding it is column-accurate'
+  assert_equal 'ab   |' "$(pad_to_width ab 5)|" 'pad_to_width pads to the width'
+  assert_equal 'abcdefg|' "$(pad_to_width abcdefg 5)|" \
+    'pad_to_width never truncates a label wider than the column'
+}
+
 test_toggle_hint_tracks_state() {
   assert_equal start "$(toggle_hint idle)" 'idle offers start'
   assert_equal pause "$(toggle_hint running)" 'running offers pause'
@@ -602,6 +634,8 @@ run_suite() {
   test_today_rows_group_by_tag
   test_today_figures_clip_at_midnight
   test_today_rows_include_the_open_interval
+  test_today_rows_are_capped_so_the_key_hints_stay_visible
+  test_row_labels_are_padded_by_column
   test_toggle_hint_tracks_state
   test_render_shows_idle_state
   test_render_shows_a_running_session_and_todays_rows

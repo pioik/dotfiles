@@ -13,6 +13,16 @@
 # Keys: ^s start/pause/resume - ^f finish - q quit
 set -euo pipefail
 
+# session_finish uses mapfile, which is bash 4+; macOS /bin/bash is 3.2. Fail
+# here with a readable message rather than halfway through a finish, after the
+# clock has already been stopped.
+readonly MINIMUM_BASH_MAJOR=4
+if [ "${BASH_VERSINFO[0]}" -lt "$MINIMUM_BASH_MAJOR" ]; then
+  printf 'timer: bash %d or newer is required, this is bash %s\n' \
+    "$MINIMUM_BASH_MAJOR" "${BASH_VERSION:-unknown}" >&2
+  exit 1
+fi
+
 STATE_DIR="${TIMER_STATE_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/timer}"
 STATE_FILE="$STATE_DIR/session"
 
@@ -39,10 +49,17 @@ readonly MAX_SESSION_AGE_HOURS=24
 
 readonly REDRAW_INTERVAL_SECONDS=1
 readonly ROW_LABEL_WIDTH=22
-readonly UNTAGGED_LABEL='—'
+readonly ROW_DURATION_WIDTH=5
+# ASCII on purpose. pad_to_width counts characters, but that count is only
+# character-accurate in a UTF-8 locale, and a tmux popup can land in the C
+# locale -- a single-byte label keeps the note column aligned in both.
+readonly UNTAGGED_LABEL='-'
 # Shown in place of a duration that could not be determined, so that a failed
 # `timew export` never reads as "no time tracked".
 readonly DURATION_UNAVAILABLE='--:--'
+# The popup is sized for this many rows plus the fixed lines around them (see
+# .config/tmux/tmux.conf), so the key hints are never pushed out of view.
+readonly MAX_TODAY_ROWS=10
 
 # Shared jq helpers. `clipped` is the reason they are shared: `timew export`
 # returns intervals that merely OVERLAP the requested range, unclipped, so an
@@ -379,6 +396,13 @@ toggle_hint() {
   esac
 }
 
+# Queue a one-shot notice for the next render.
+#
+# MESSAGE is a global that render clears after showing it, so render MUST be
+# called directly -- never as `$(render)`. A command substitution runs it in a
+# subshell, where the clear cannot reach this shell and the notice would stick
+# on screen forever. The same rule applies to notify's callers: anything that
+# notifies has to run in this shell too.
 notify() {
   MESSAGE="$1"
 }
@@ -392,6 +416,25 @@ render_status_line() {
   esac
 }
 
+# Left-pad to a width in CHARACTERS. printf's %-*s pads by bytes, which shifts
+# the note column of any row whose label holds a multi-byte character.
+pad_to_width() {
+  local text="$1" width="$2" length="${#1}"
+  printf '%s' "$text"
+  if [ "$length" -lt "$width" ]; then
+    printf '%*s' "$((width - length))" ''
+  fi
+}
+
+render_today_row() {
+  local seconds="$1" tag="$2" note="$3"
+  printf '  %*s  %s %s\n' \
+    "$ROW_DURATION_WIDTH" "$(format_hm "$seconds")" \
+    "$(pad_to_width "${tag:-$UNTAGGED_LABEL}" "$ROW_LABEL_WIDTH")" "$note"
+}
+
+# At most MAX_TODAY_ROWS rows, so that the key hints stay inside the popup on a
+# busy day; the overflow is counted on a line of its own.
 render_today() {
   local total
   if total="$(today_total_seconds)"; then
@@ -401,11 +444,18 @@ render_today() {
     notify 'timewarrior export failed'
   fi
 
-  local seconds tag note
+  local seconds tag note shown=0 hidden=0
   while IFS=$'\t' read -r seconds tag note; do
-    printf '  %5s  %-*s %s\n' \
-      "$(format_hm "$seconds")" "$ROW_LABEL_WIDTH" "${tag:-$UNTAGGED_LABEL}" "$note"
+    if [ "$shown" -lt "$MAX_TODAY_ROWS" ]; then
+      render_today_row "$seconds" "$tag" "$note"
+      shown=$((shown + 1))
+    else
+      hidden=$((hidden + 1))
+    fi
   done < <(today_rows)
+  if [ "$hidden" -gt 0 ]; then
+    printf '  ... and %d more (timew summary today)\n' "$hidden"
+  fi
 }
 
 # Writes the whole screen to stdout. Call it directly: see notify.
