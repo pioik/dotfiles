@@ -117,6 +117,11 @@ The `~/Scripts/timetrack` repo itself is left on disk and unmodified, so the
 old tooling is recoverable by re-stowing. Its timewarrior data is shared —
 intervals tagged by `tt` stay visible to `timer` and to `timew`.
 
+Both steps are deferred until this branch is merged, because `~/.config/tmux`
+and `~/bin` are symlinks into the main checkout: the new binding only becomes
+live, and `~/bin/timer` only exists, once `feat/timer-tmux-popup` lands on
+`main`. Re-stowing `~/Scripts/timetrack` brings `tt` back at any time.
+
 ## Testing
 
 `dotfiles/bin/timer-test` runs the script's functions against a throwaway
