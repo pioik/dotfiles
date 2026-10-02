@@ -23,6 +23,22 @@ readonly SECONDS_PER_MINUTE=60
 # cannot read, so every duration goes through strptime with this format.
 readonly TIMEW_TIMESTAMP_FORMAT='%Y%m%dT%H%M%SZ'
 
+readonly REDRAW_INTERVAL_SECONDS=1
+readonly ROW_LABEL_WIDTH=22
+readonly UNTAGGED_LABEL='—'
+
+readonly KEY_TOGGLE=$'\x13' # ctrl-s
+readonly KEY_FINISH=$'\x06' # ctrl-f
+readonly KEY_ESCAPE=$'\x1b'
+
+# A one-shot notice shown on the next render, then cleared. Backed by a file,
+# not a shell variable: render() is captured via command substitution in
+# tests, which forks a subshell, so a plain variable it clears there would
+# never be seen as cleared by the parent shell.
+MESSAGE_FILE="$STATE_DIR/message"
+# The terminal settings to restore on exit; set by main.
+SAVED_STTY=''
+
 timer_is_active() {
   [ "$(timew get dom.active)" = "1" ]
 }
@@ -176,3 +192,107 @@ today_rows() {
       | [ (.seconds | tostring), .tag, .note ]
       | @tsv'
 }
+
+toggle_hint() {
+  case "$1" in
+    idle) echo start ;;
+    running) echo pause ;;
+    paused) echo resume ;;
+  esac
+}
+
+notify() {
+  mkdir -p "$STATE_DIR"
+  printf '%s' "$1" >"$MESSAGE_FILE"
+}
+
+render_status_line() {
+  local state="$1" elapsed="$2"
+  case "$state" in
+    running) printf '  ● %s   running\n' "$(format_hms "$elapsed")" ;;
+    paused) printf '  ⏸ %s   paused\n' "$(format_hms "$elapsed")" ;;
+    idle) printf '  ○ —   idle\n' ;;
+  esac
+}
+
+render_today() {
+  printf '  today  %s\n\n' "$(format_hm "$(today_total_seconds)")"
+  local seconds tag note
+  while IFS=$'\t' read -r seconds tag note; do
+    printf '  %5s  %-*s %s\n' \
+      "$(format_hm "$seconds")" "$ROW_LABEL_WIDTH" "${tag:-$UNTAGGED_LABEL}" "$note"
+  done < <(today_rows)
+}
+
+render() {
+  local state
+  state="$(session_state)"
+  printf '\n'
+  render_status_line "$state" "$(session_elapsed_seconds)"
+  printf '\n'
+  render_today
+  if [ -f "$MESSAGE_FILE" ]; then
+    printf '\n  %s\n' "$(cat "$MESSAGE_FILE")"
+    rm -f "$MESSAGE_FILE"
+  fi
+  printf '\n  ^s %s   ^f finish   q quit\n' "$(toggle_hint "$state")"
+}
+
+enter_raw_mode() {
+  # Ctrl-S is XOFF terminal flow control, so without -ixon the keypress never
+  # reaches this script at all.
+  stty -echo -icanon -ixon
+  printf '\033[?25l'
+}
+
+leave_raw_mode() {
+  printf '\033[?25h'
+  if [ -n "$SAVED_STTY" ]; then
+    stty "$SAVED_STTY"
+  fi
+}
+
+# Ask one question on the terminal, with echo and line editing restored.
+prompt_line() {
+  local label="$1" answer=''
+  leave_raw_mode
+  printf '\n  %s' "$label" >/dev/tty
+  IFS= read -r answer </dev/tty || answer=''
+  enter_raw_mode
+  printf '%s' "$answer"
+}
+
+finish_interactively() {
+  if ! session_is_open && ! timer_is_active; then
+    notify 'nothing to finish'
+    return 0
+  fi
+  local name note
+  name="$(prompt_line 'what was it?  ')"
+  note="$(prompt_line 'note (optional)  ')"
+  session_finish "$name" "$note"
+}
+
+main() {
+  SAVED_STTY="$(stty -g)"
+  trap 'leave_raw_mode; printf "\n"' EXIT
+  enter_raw_mode
+
+  local key
+  while :; do
+    printf '\033[H\033[2J'
+    render
+    key=''
+    read -rsn1 -t "$REDRAW_INTERVAL_SECONDS" key || true
+    case "$key" in
+      "$KEY_TOGGLE") session_toggle ;;
+      "$KEY_FINISH") finish_interactively ;;
+      q | "$KEY_ESCAPE") return 0 ;;
+    esac
+  done
+}
+
+# Run the loop only when executed; timer-test sources this file.
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  main "$@"
+fi

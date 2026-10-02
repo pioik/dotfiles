@@ -235,6 +235,59 @@ test_today_rows_group_by_tag() {
   assert_equal 2700 "$(today_total_seconds)" 'today total sums every interval'
 }
 
+test_toggle_hint_tracks_state() {
+  assert_equal start "$(toggle_hint idle)" 'idle offers start'
+  assert_equal pause "$(toggle_hint running)" 'running offers pause'
+  assert_equal resume "$(toggle_hint paused)" 'paused offers resume'
+}
+
+test_render_shows_idle_state() {
+  reset_tracking
+  local screen
+  screen="$(render)"
+  assert_equal yes \
+    "$(case "$screen" in *"idle"*) echo yes ;; *) echo no ;; esac)" \
+    'the idle screen says idle'
+  assert_equal yes \
+    "$(case "$screen" in *"^s start"*) echo yes ;; *) echo no ;; esac)" \
+    'the idle screen offers start'
+}
+
+test_render_shows_a_running_session_and_todays_rows() {
+  reset_tracking
+  skip_unless_clock_past_fixtures 'render shows a running session' || return 0
+  timew track "$(today_at 0 5)" - "$(today_at 0 35)" 'CN-604 review' >/dev/null
+  session_start
+  local screen
+  screen="$(render)"
+  assert_equal yes \
+    "$(case "$screen" in *"running"*) echo yes ;; *) echo no ;; esac)" \
+    'the screen reports the running session'
+  assert_equal yes \
+    "$(case "$screen" in *"^s pause"*) echo yes ;; *) echo no ;; esac)" \
+    'a running session offers pause'
+  assert_equal yes \
+    "$(case "$screen" in *"CN-604 review"*) echo yes ;; *) echo no ;; esac)" \
+    "today's rows appear on the screen"
+  assert_equal yes \
+    "$(case "$screen" in *"0:30"*) echo yes ;; *) echo no ;; esac)" \
+    "today's total appears on the screen"
+}
+
+test_notify_message_shows_once() {
+  reset_tracking
+  notify 'nothing to finish'
+  local first second
+  first="$(render)"
+  second="$(render)"
+  assert_equal yes \
+    "$(case "$first" in *"nothing to finish"*) echo yes ;; *) echo no ;; esac)" \
+    'a notice appears on the next render'
+  assert_equal no \
+    "$(case "$second" in *"nothing to finish"*) echo yes ;; *) echo no ;; esac)" \
+    'a notice is cleared after being shown'
+}
+
 run_suite() {
   test_state_machine
   test_pause_keeps_session_open
@@ -248,6 +301,10 @@ run_suite() {
   test_elapsed_is_zero_when_idle
   test_elapsed_sums_across_pauses
   test_today_rows_group_by_tag
+  test_toggle_hint_tracks_state
+  test_render_shows_idle_state
+  test_render_shows_a_running_session_and_todays_rows
+  test_notify_message_shows_once
 }
 
 run_suite
