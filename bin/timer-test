@@ -277,14 +277,19 @@ test_render_shows_a_running_session_and_todays_rows() {
 test_notify_message_shows_once() {
   reset_tracking
   notify 'nothing to finish'
-  local first second
-  first="$(render)"
-  second="$(render)"
+  # Capture render by REDIRECT, never by command substitution: `$(render)`
+  # runs render in a subshell, where its one-shot clear of MESSAGE cannot
+  # reach this shell, and the second assertion would fail for that reason
+  # alone. A redirect keeps render in the current shell, which is also how
+  # the real loop calls it.
+  local screen="$TEST_ROOT/screen.txt"
+  render >"$screen"
   assert_equal yes \
-    "$(case "$first" in *"nothing to finish"*) echo yes ;; *) echo no ;; esac)" \
+    "$(case "$(cat "$screen")" in *"nothing to finish"*) echo yes ;; *) echo no ;; esac)" \
     'a notice appears on the next render'
+  render >"$screen"
   assert_equal no \
-    "$(case "$second" in *"nothing to finish"*) echo yes ;; *) echo no ;; esac)" \
+    "$(case "$(cat "$screen")" in *"nothing to finish"*) echo yes ;; *) echo no ;; esac)" \
     'a notice is cleared after being shown'
 }
 

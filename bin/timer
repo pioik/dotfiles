@@ -31,11 +31,8 @@ readonly KEY_TOGGLE=$'\x13' # ctrl-s
 readonly KEY_FINISH=$'\x06' # ctrl-f
 readonly KEY_ESCAPE=$'\x1b'
 
-# A one-shot notice shown on the next render, then cleared. Backed by a file,
-# not a shell variable: render() is captured via command substitution in
-# tests, which forks a subshell, so a plain variable it clears there would
-# never be seen as cleared by the parent shell.
-MESSAGE_FILE="$STATE_DIR/message"
+# A one-shot notice shown on the next render, then cleared.
+MESSAGE=''
 # The terminal settings to restore on exit; set by main.
 SAVED_STTY=''
 
@@ -202,8 +199,7 @@ toggle_hint() {
 }
 
 notify() {
-  mkdir -p "$STATE_DIR"
-  printf '%s' "$1" >"$MESSAGE_FILE"
+  MESSAGE="$1"
 }
 
 render_status_line() {
@@ -231,9 +227,9 @@ render() {
   render_status_line "$state" "$(session_elapsed_seconds)"
   printf '\n'
   render_today
-  if [ -f "$MESSAGE_FILE" ]; then
-    printf '\n  %s\n' "$(cat "$MESSAGE_FILE")"
-    rm -f "$MESSAGE_FILE"
+  if [ -n "$MESSAGE" ]; then
+    printf '\n  %s\n' "$MESSAGE"
+    MESSAGE=''
   fi
   printf '\n  ^s %s   ^f finish   q quit\n' "$(toggle_hint "$state")"
 }
