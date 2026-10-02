@@ -54,7 +54,7 @@ Functions stay under ~40 lines each.
 
 **Interfaces:**
 - Consumes: nothing.
-- Produces: `timer_is_active()` → exit 0 when timewarrior is tracking. `session_is_open()` → exit 0 when the state file exists. `session_state()` → prints `idle`|`running`|`paused`. `session_started_at()` → prints the session's ISO start timestamp. `session_start()`, `session_pause()`, `session_resume()`, `session_toggle()` → no output. Globals `STATE_DIR`, `STATE_FILE`.
+- Produces: `timer_is_active()` → exit 0 when timewarrior is tracking. `session_is_open()` → exit 0 when the state file exists. `session_state()` → prints `idle`|`running`|`paused`. `session_started_at()` → prints the session's ISO start timestamp. `stop_or_discard_active_interval()` → closes the active interval, discarding it if it is sub-second. `session_start()`, `session_pause()`, `session_resume()`, `session_toggle()` → no output. Globals `STATE_DIR`, `STATE_FILE`.
 
 - [ ] **Step 1: Write the failing test**
 
@@ -157,9 +157,24 @@ test_pause_keeps_session_open() {
     'pause preserves the session start timestamp'
 }
 
+# Starting and pausing within one second is a double-tap of ^s. Timewarrior
+# cannot stop a zero-length interval, so it must be discarded -- otherwise the
+# script aborts and leaves the clock running.
+test_pause_discards_a_sub_second_interval() {
+  reset_tracking
+  session_start
+  session_pause
+  assert_equal paused "$(session_state)" 'a sub-second pause still pauses'
+  assert_equal open "$(session_is_open && echo open || echo closed)" \
+    'a sub-second pause leaves the session open'
+  assert_equal '' "$(timew export | jq -r '.[].id')" \
+    'the sub-second interval is discarded, not recorded'
+}
+
 run_suite() {
   test_state_machine
   test_pause_keeps_session_open
+  test_pause_discards_a_sub_second_interval
 }
 
 run_suite
@@ -234,8 +249,20 @@ session_start() {
   timew get dom.active.start >"$STATE_FILE"
 }
 
-session_pause() {
+# Timewarrior refuses an end equal to the start, so an interval closed in the
+# same second it opened cannot be stopped -- it is discarded instead. It
+# carries no information, and without this a double-tap of ^s would abort the
+# script while leaving the clock running.
+stop_or_discard_active_interval() {
+  if [ "$(timew get dom.active.start)" = "$(date '+%Y-%m-%dT%H:%M:%S')" ]; then
+    timew cancel >/dev/null
+    return 0
+  fi
   timew stop >/dev/null
+}
+
+session_pause() {
+  stop_or_discard_active_interval
 }
 
 session_resume() {
@@ -257,7 +284,7 @@ session_toggle() {
 ./bin/timer-test
 ```
 
-Expected: PASS — `6 checks, 0 failures`.
+Expected: PASS — `9 checks, 0 failures`.
 
 - [ ] **Step 5: Commit**
 
@@ -283,7 +310,7 @@ MSG
 - Modify: `bin/timer-test` (add tests, register them in `run_suite`)
 
 **Interfaces:**
-- Consumes: `timer_is_active`, `session_is_open`, `session_started_at`, `session_start`, `session_pause`, `session_resume` from Task 1.
+- Consumes: `timer_is_active`, `session_is_open`, `session_started_at`, `stop_or_discard_active_interval`, `session_start`, `session_pause`, `session_resume` from Task 1.
 - Produces: `session_interval_ids()` → prints one `@<id>` per line. `session_finish "<name>" "<note>"` → tags and annotates every interval of the session and removes the state file.
 
 - [ ] **Step 1: Write the failing tests**
@@ -300,11 +327,27 @@ tracked_annotations() {
   timew export | jq -r '.[] | (.annotation // "")'
 }
 
+# A closed session of two intervals, plus the state file that covers them.
+# Built with `timew track` rather than live start/pause/resume: intervals
+# opened and closed within one second are discarded, so a live session would
+# leave nothing to tag.
+given_a_two_interval_session() {
+  timew track "$(today_at 0 5)" - "$(today_at 0 6)" >/dev/null
+  timew track "$(today_at 0 8)" - "$(today_at 0 9)" >/dev/null
+  mkdir -p "$STATE_DIR"
+  today_at 0 4 >"$STATE_FILE"
+}
+
+given_a_one_interval_session() {
+  timew track "$(today_at 0 5)" - "$(today_at 0 6)" >/dev/null
+  mkdir -p "$STATE_DIR"
+  today_at 0 4 >"$STATE_FILE"
+}
+
 test_finish_tags_every_interval_of_the_session() {
   reset_tracking
-  session_start
-  session_pause
-  session_resume
+  skip_unless_clock_past_fixtures 'finish tags every interval' || return 0
+  given_a_two_interval_session
   session_finish 'CN-604 review' 'reviewed the batch import MR'
 
   assert_equal idle "$(session_state)" 'finish closes the session'
@@ -317,7 +360,8 @@ reviewed the batch import MR' "$(tracked_annotations)" \
 
 test_finish_with_empty_name_leaves_intervals_untagged() {
   reset_tracking
-  session_start
+  skip_unless_clock_past_fixtures 'finish with an empty name' || return 0
+  given_a_one_interval_session
   session_finish '' 'just a note'
 
   assert_equal idle "$(session_state)" 'finish with an empty name still closes'
@@ -328,7 +372,8 @@ test_finish_with_empty_name_leaves_intervals_untagged() {
 
 test_finish_with_empty_note_skips_the_annotation() {
   reset_tracking
-  session_start
+  skip_unless_clock_past_fixtures 'finish with an empty note' || return 0
+  given_a_one_interval_session
   session_finish standup ''
 
   assert_equal standup "$(tracked_tags)" 'the tag is still applied'
@@ -344,9 +389,12 @@ test_finish_without_a_session_is_a_no_op() {
 
 test_finish_only_touches_the_current_session() {
   reset_tracking
-  session_start
+  skip_unless_clock_past_fixtures 'finish only touches the current session' || return 0
+  given_a_one_interval_session
   session_finish 'first task' 'first note'
-  session_start
+
+  timew track "$(today_at 0 20)" - "$(today_at 0 21)" >/dev/null
+  today_at 0 19 >"$STATE_FILE"
   session_finish 'second task' 'second note'
 
   assert_equal 'first task
@@ -360,6 +408,7 @@ Replace `run_suite` with:
 run_suite() {
   test_state_machine
   test_pause_keeps_session_open
+  test_pause_discards_a_sub_second_interval
   test_finish_tags_every_interval_of_the_session
   test_finish_with_empty_name_leaves_intervals_untagged
   test_finish_with_empty_note_skips_the_annotation
@@ -397,7 +446,7 @@ session_finish() {
     return 0
   fi
   if timer_is_active; then
-    timew stop >/dev/null
+    stop_or_discard_active_interval
   fi
 
   local ids=()
@@ -421,7 +470,7 @@ session_finish() {
 ./bin/timer-test
 ```
 
-Expected: PASS — `17 checks, 0 failures`.
+Expected: PASS — `20 checks, 0 failures`.
 
 - [ ] **Step 5: Commit**
 
@@ -603,7 +652,7 @@ today_rows() {
 ./bin/timer-test
 ```
 
-Expected: PASS — `28 checks, 0 failures`.
+Expected: PASS — `31 checks, 0 failures`.
 
 - [ ] **Step 5: Commit**
 
@@ -843,7 +892,7 @@ fi
 ./bin/timer-test
 ```
 
-Expected: PASS — `39 checks, 0 failures`.
+Expected: PASS — `42 checks, 0 failures`.
 
 - [ ] **Step 5: Check the script for shell issues**
 
