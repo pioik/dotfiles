@@ -728,14 +728,19 @@ test_render_shows_a_running_session_and_todays_rows() {
 test_notify_message_shows_once() {
   reset_tracking
   notify 'nothing to finish'
-  local first second
-  first="$(render)"
-  second="$(render)"
+  # Capture render by REDIRECT, never by command substitution: `$(render)`
+  # runs render in a subshell, where its one-shot clear of MESSAGE cannot
+  # reach this shell, and the second assertion would fail for that reason
+  # alone. A redirect keeps render in the current shell, which is also how
+  # the real loop calls it.
+  local screen="$TEST_ROOT/screen.txt"
+  render >"$screen"
   assert_equal yes \
-    "$(case "$first" in *"nothing to finish"*) echo yes ;; *) echo no ;; esac)" \
+    "$(case "$(cat "$screen")" in *"nothing to finish"*) echo yes ;; *) echo no ;; esac)" \
     'a notice appears on the next render'
+  render >"$screen"
   assert_equal no \
-    "$(case "$second" in *"nothing to finish"*) echo yes ;; *) echo no ;; esac)" \
+    "$(case "$(cat "$screen")" in *"nothing to finish"*) echo yes ;; *) echo no ;; esac)" \
     'a notice is cleared after being shown'
 }
 ```
@@ -751,6 +756,12 @@ Register them in `run_suite`, after the existing entries:
 
 `render` calls no terminal-control escapes itself (clearing the screen is the
 loop's job), which is what makes it testable by capturing its stdout.
+
+The one-shot notice stays an ordinary shell variable — it is transient UI
+state, and persisting it to a file would leave a stale notice on disk after a
+crash or a closed popup, to be shown on the next launch. `main` calls `render`
+directly, so the in-render clear works in production; only a test that captures
+render in a subshell would miss it, which is why the test above redirects.
 
 - [ ] **Step 2: Run the tests to verify they fail**
 
