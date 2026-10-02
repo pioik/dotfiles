@@ -345,6 +345,138 @@ test_finish_checks_the_exit_status_of_timew_tag() {
     'a runtime rejection leaves the session open'
 }
 
+# `timew annotate` reads a note that is a single date or duration word as part
+# of its own filter: it exits 0, reports "Removed annotation", and stores
+# nothing. The exit status therefore proves nothing and the note is confirmed
+# by reading it back instead.
+test_finish_refuses_a_note_timewarrior_would_swallow() {
+  reset_tracking
+  skip_unless_clock_past_fixtures 'finish refuses a swallowed note' || return 0
+  local note
+  for note in daily today 604 1h; do
+    reset_tracking
+    given_a_one_interval_session
+
+    assert_equal refused \
+      "$(session_finish standup "$note" && echo applied || echo refused)" \
+      "the note '$note' does not finish the session"
+    assert_equal '' "$(tracked_annotations)" \
+      "the note '$note' is not reported as stored when it was dropped"
+    assert_equal '' "$(tracked_tags)" "a dropped note tags nothing ('$note')"
+    assert_equal open "$(session_is_open && echo open || echo closed)" \
+      "a dropped note leaves the session open ('$note')"
+  done
+
+  session_finish standup "$note" || true
+  assert_equal yes \
+    "$(case "$FINISH_ERROR" in *"$note"*) echo yes ;; *) echo no ;; esac)" \
+    'the dropped note is reported back to the user'
+
+  # The session left open by the last iteration is still finishable, so the
+  # user really can retry with a note timewarrior keeps.
+  session_finish standup 'daily sync'
+  assert_equal 'daily sync' "$(tracked_annotations)" \
+    'retrying with a note timewarrior keeps works'
+  assert_equal idle "$(session_state)" 'the retry closes the session'
+}
+
+# The read-back must not reject notes timewarrior stores perfectly well --
+# including an ordinary single word, which is the shape most at risk of being
+# over-rejected by a shape check.
+test_finish_stores_the_notes_timewarrior_accepts() {
+  reset_tracking
+  skip_unless_clock_past_fixtures 'finish stores accepted notes' || return 0
+  given_a_one_interval_session
+  session_finish 'CN-604 review' standup
+  assert_equal standup "$(tracked_annotations)" \
+    'an ordinary single-word note is stored'
+  assert_equal idle "$(session_state)" 'a single-word note closes the session'
+
+  reset_tracking
+  given_a_one_interval_session
+  session_finish 'CN-604 review' 'daily sync'
+  assert_equal 'daily sync' "$(tracked_annotations)" \
+    'a multi-word note starting with a date word is stored'
+}
+
+# The read-back on its own: a note timewarrior removed must not come back as
+# stored, and one that landed must.
+test_note_read_back_reflects_what_timewarrior_kept() {
+  reset_tracking
+  skip_unless_clock_past_fixtures 'the note read-back is accurate' || return 0
+  given_a_one_interval_session
+  local started_at
+  started_at="$(cat "$STATE_FILE")"
+
+  timew annotate @1 daily >/dev/null
+  assert_equal no \
+    "$(note_was_stored "$started_at" daily && echo yes || echo no)" \
+    'a note timewarrior removed is not reported as stored'
+  timew annotate @1 'daily sync' >/dev/null
+  assert_equal yes \
+    "$(note_was_stored "$started_at" 'daily sync' && echo yes || echo no)" \
+    'a note that landed is reported as stored'
+}
+
+# When the filter leaves no interval the session may claim, the name and note
+# the user just typed have nowhere to go. Dropping them without a word is the
+# same defect as losing a note.
+test_finish_reports_a_session_with_no_claimable_interval() {
+  reset_tracking
+  skip_unless_clock_past_fixtures 'finish reports an unclaimable session' || return 0
+  timew track "$(today_at 0 5)" - "$(today_at 0 6)" already-named >/dev/null
+  given_a_session_started_at "$(today_at 0 4)"
+
+  assert_equal refused \
+    "$(session_finish 'real name' 'the note' && echo applied || echo refused)" \
+    'a session with nothing left to name does not finish'
+  session_finish 'real name' 'the note' || true
+  assert_equal yes \
+    "$(case "$FINISH_ERROR" in *'"real name" / "the note"'*) echo yes ;; *) echo no ;; esac)" \
+    'the refusal repeats the typed name and note so neither is lost'
+  assert_equal already-named "$(tracked_tags)" \
+    'the interval that was already named keeps its tag'
+  assert_equal open "$(session_is_open && echo open || echo closed)" \
+    'the session stays open so the typed text can be retried'
+}
+
+# With nothing typed there is nothing to lose, so the same situation just
+# closes the session.
+test_finish_closes_an_unclaimable_session_when_nothing_was_typed() {
+  reset_tracking
+  skip_unless_clock_past_fixtures 'an unclaimable session with no text closes' || return 0
+  timew track "$(today_at 0 5)" - "$(today_at 0 6)" already-named >/dev/null
+  given_a_session_started_at "$(today_at 0 4)"
+
+  session_finish '' ''
+  assert_equal idle "$(session_state)" \
+    'nothing typed means nothing to report, so the session closes'
+}
+
+# A hand-edited or truncated state file used to reach the age arithmetic, which
+# spilled three lines of shell diagnostics onto the popup and then blamed the
+# age limit instead of the file.
+test_finish_reports_a_corrupt_state_file() {
+  reset_tracking
+  given_a_session_started_at garbage
+  local noise="$TEST_ROOT/corrupt-state-stderr.txt"
+
+  assert_equal refused \
+    "$(session_finish standup 'the note' 2>"$noise" && echo applied || echo refused)" \
+    'a corrupt state file does not finish the session'
+  assert_equal 0 "$(wc -c <"$noise" | tr -d ' ')" \
+    'a corrupt state file leaks no shell diagnostics onto the popup'
+  session_finish standup 'the note' 2>/dev/null || true
+  assert_equal yes \
+    "$(case "$FINISH_ERROR" in *'instead of a timestamp'*) echo yes ;; *) echo no ;; esac)" \
+    'the user is told the state file is the problem'
+  assert_equal no \
+    "$(case "$FINISH_ERROR" in *"${MAX_SESSION_AGE_HOURS}h limit"*) echo yes ;; *) echo no ;; esac)" \
+    'a corrupt state file is not reported as an age-limit refusal'
+  assert_equal open "$(session_is_open && echo open || echo closed)" \
+    'a corrupt state file leaves the session open'
+}
+
 # A `timew start` issued outside the popup leaves no state file. The session
 # start has to be read BEFORE the clock is stopped, because dom.active.start
 # ceases to exist the moment the interval closes.
@@ -625,6 +757,12 @@ run_suite() {
   test_name_validation_rejects_what_timewarrior_reads_as_a_date
   test_finish_reports_a_rejected_name_without_losing_the_note
   test_finish_checks_the_exit_status_of_timew_tag
+  test_finish_refuses_a_note_timewarrior_would_swallow
+  test_finish_stores_the_notes_timewarrior_accepts
+  test_note_read_back_reflects_what_timewarrior_kept
+  test_finish_reports_a_session_with_no_claimable_interval
+  test_finish_closes_an_unclaimable_session_when_nothing_was_typed
+  test_finish_reports_a_corrupt_state_file
   test_finish_handles_an_externally_started_interval
   test_duration_formatting
   test_an_unknown_duration_is_not_rendered_as_zero

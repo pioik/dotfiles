@@ -73,6 +73,18 @@ readonly JQ_DURATION_PRELUDE='
     | if $clipped_end > $clipped_start then $clipped_end - $clipped_start else 0 end;
 '
 
+# The one definition of "an interval this session may claim" -- see
+# session_interval_ids for why each filter is load-bearing. Both the write and
+# the read-back that confirms it use this, so the two can never disagree about
+# which intervals the session owns. Expects `secs` from JQ_DURATION_PRELUDE and
+# the window start in `$from`.
+readonly JQ_SESSION_INTERVALS_PRELUDE='
+  def session_intervals:
+    .[]
+    | select(((.tags // []) | length) == 0)
+    | select((.start | secs) >= $from);
+'
+
 readonly KEY_TOGGLE=$'\x13' # ctrl-s
 readonly KEY_FINISH=$'\x06' # ctrl-f
 readonly KEY_ESCAPE=$'\x1b'
@@ -97,6 +109,15 @@ start_of_today() {
 # this is a macOS dotfiles repo.
 epoch_of_local_timestamp() {
   date -j -f "$LOCAL_TIMESTAMP_FORMAT" "$1" '+%s'
+}
+
+# Whether a timestamp is readable as LOCAL_TIMESTAMP_FORMAT. A hand-edited or
+# truncated state file otherwise reaches session_age_seconds' arithmetic as an
+# empty string, which spills raw shell diagnostics onto the popup and then
+# blames the age limit. date's own complaint is discarded because this
+# condition is reported through FINISH_ERROR instead.
+timestamp_is_parsable() {
+  epoch_of_local_timestamp "$1" >/dev/null 2>&1
 }
 
 timer_is_active() {
@@ -208,11 +229,8 @@ session_interval_ids() {
   printf '%s' "$exported" | jq -r \
     --arg format "$TIMEW_TIMESTAMP_FORMAT" \
     --argjson from "$(epoch_of_local_timestamp "$started_at")" \
-    "$JQ_DURATION_PRELUDE"'
-      .[]
-      | select(((.tags // []) | length) == 0)
-      | select((.start | secs) >= $from)
-      | .id | "@" + tostring'
+    "$JQ_DURATION_PRELUDE$JQ_SESSION_INTERVALS_PRELUDE"'
+      session_intervals | .id | "@" + tostring'
 }
 
 # Timewarrior reads the words of a tag list as dates and ids wherever it can,
@@ -237,6 +255,53 @@ name_is_taggable() {
   return 0
 }
 
+# Whether every interval of the session now carries exactly this note.
+#
+# `timew annotate` reads the words of an annotation as dates wherever it can,
+# just as `timew tag` does -- but a note swallowed that way exits 0 and REMOVES
+# the annotation ("daily", "today", "604", "1h", "sow", ... all behave this
+# way), so the exit status cannot detect it. Reading the note back covers that
+# whole class without reimplementing timewarrior's date grammar.
+#
+# Under pipefail a failing `timew export` or `jq` becomes the status of the
+# pipeline, so the caller can tell "the note is not there" from "could not
+# look" -- the two call for different messages.
+note_was_stored() {
+  local started_at="$1" note="$2"
+  timew export "$started_at" - now | jq -e \
+    --arg format "$TIMEW_TIMESTAMP_FORMAT" \
+    --arg note "$note" \
+    --argjson from "$(epoch_of_local_timestamp "$started_at")" \
+    "$JQ_DURATION_PRELUDE$JQ_SESSION_INTERVALS_PRELUDE"'
+      [ session_intervals | .annotation // "" ]
+      | if length == 0 then false else all(. == $note) end' >/dev/null
+}
+
+# The status jq -e exits with when its result is false, as opposed to any other
+# nonzero status, which means the read-back itself could not be carried out.
+readonly NOTE_IS_ABSENT=1
+
+# Annotate the given intervals and confirm the note really landed.
+apply_note() {
+  local started_at="$1" note="$2"
+  shift 2
+  if ! timew annotate "$@" "$note" >/dev/null; then
+    FINISH_ERROR='timewarrior refused the note, nothing was changed'
+    return 1
+  fi
+  local status=0
+  note_was_stored "$started_at" "$note" || status=$?
+  if [ "$status" -eq "$NOTE_IS_ABSENT" ]; then
+    FINISH_ERROR="timewarrior reads \"$note\" as a date and dropped it instead of storing it; nothing was named, press ^f again with a word added to the note"
+    return 1
+  fi
+  if [ "$status" -ne 0 ]; then
+    FINISH_ERROR='the note could not be read back, so nothing was named'
+    return 1
+  fi
+  return 0
+}
+
 # Stamp the name and note onto the session's intervals. The note goes on first
 # on purpose: if timewarrior then rejects the name, the text the user typed is
 # already saved and the intervals are still untagged, so pressing ^f again with
@@ -252,10 +317,17 @@ apply_name_and_note() {
     mapfile -t ids <<<"$id_lines"
   fi
   if [ "${#ids[@]}" -eq 0 ]; then
-    return 0 # nothing was tracked, or it was already named: just close up
+    # Nothing was tracked, or every interval is already named. With nothing
+    # typed there is nothing to lose, but otherwise the name and note have
+    # nowhere to go, and dropping them without a word is the one thing this
+    # path must not do.
+    if [ -z "$name" ] && [ -z "$note" ]; then
+      return 0
+    fi
+    FINISH_ERROR="this session has no interval of its own left to name -- its time was never tracked, or is already tagged; nothing was changed. Your text: \"$name\" / \"$note\""
+    return 1
   fi
-  if [ -n "$note" ] && ! timew annotate "${ids[@]}" "$note" >/dev/null; then
-    FINISH_ERROR='timewarrior refused the note, nothing was changed'
+  if [ -n "$note" ] && ! apply_note "$started_at" "$note" "${ids[@]}"; then
     return 1
   fi
   if [ -z "$name" ]; then
@@ -291,6 +363,10 @@ session_finish() {
   started_at="$(session_started_at)"
   if [ -z "$started_at" ]; then
     FINISH_ERROR='cannot tell when this session started, nothing was changed'
+    return 1
+  fi
+  if ! timestamp_is_parsable "$started_at"; then
+    FINISH_ERROR="the session file holds \"$started_at\" instead of a timestamp, nothing was changed -- delete $STATE_FILE to start over"
     return 1
   fi
   if ! session_age_is_within_limit "$started_at"; then
