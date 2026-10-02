@@ -293,6 +293,69 @@ test_notify_message_shows_once() {
     'a notice is cleared after being shown'
 }
 
+# The raw-mode helpers call stty, and the suite has no pty to hand them.
+stub_stty() {
+  stty() { :; }
+}
+
+# prompt_line reads from and writes to $TERMINAL. A plain file stands in for
+# the tty: writes append to the end, reads start at the beginning, so the
+# prompt and the cursor escapes cannot disturb the answer being read.
+with_terminal_file() {
+  local terminal_file="$1"
+  shift
+  local saved="$TERMINAL" status=0
+  TERMINAL="$terminal_file"
+  "$@" || status=$?
+  TERMINAL="$saved"
+  return "$status"
+}
+
+# Every terminal escape must go to the terminal and never to stdout: callers
+# capture prompt_line with $(...), so an escape on its stdout is appended to
+# whatever the user typed.
+test_raw_mode_helpers_write_no_escape_to_stdout() {
+  stub_stty
+  local terminal_file="$TEST_ROOT/escapes"
+  : >"$terminal_file"
+  local captured
+  captured="$(with_terminal_file "$terminal_file" leave_raw_mode)"
+  captured+="$(with_terminal_file "$terminal_file" enter_raw_mode)"
+  unset -f stty
+
+  assert_equal '' "$captured" \
+    'the raw-mode helpers print no terminal escape on stdout'
+  assert_equal yes \
+    "$(case "$(cat "$terminal_file")" in *$'\033[?25h'*) echo yes ;; *) echo no ;; esac)" \
+    'the cursor-show escape is written to the terminal instead'
+  assert_equal yes \
+    "$(case "$(cat "$terminal_file")" in *$'\033[?25l'*) echo yes ;; *) echo no ;; esac)" \
+    'the cursor-hide escape is written to the terminal instead'
+}
+
+prompt_line_answer() {
+  local typed="$1" terminal_file="$TEST_ROOT/prompt"
+  printf '%s\n' "$typed" >"$terminal_file"
+  with_terminal_file "$terminal_file" prompt_line 'what was it?  '
+}
+
+test_prompt_line_returns_only_the_answer() {
+  stub_stty
+  local answer
+  answer="$(prompt_line_answer 'typed name')"
+  local empty
+  empty="$(prompt_line_answer '')"
+  unset -f stty
+
+  assert_equal 'typed name' "$answer" \
+    'prompt_line returns the typed answer with nothing added'
+  assert_equal '' "$empty" \
+    'an empty answer comes back empty, so it still leaves intervals untagged'
+  assert_equal no \
+    "$(case "$answer" in *$'\033'*) echo yes ;; *) echo no ;; esac)" \
+    'the captured answer carries no escape bytes into timewarrior'
+}
+
 run_suite() {
   test_state_machine
   test_pause_keeps_session_open
@@ -310,6 +373,8 @@ run_suite() {
   test_render_shows_idle_state
   test_render_shows_a_running_session_and_todays_rows
   test_notify_message_shows_once
+  test_raw_mode_helpers_write_no_escape_to_stdout
+  test_prompt_line_returns_only_the_answer
 }
 
 run_suite

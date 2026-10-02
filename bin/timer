@@ -16,6 +16,10 @@ set -euo pipefail
 STATE_DIR="${TIMER_STATE_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/timer}"
 STATE_FILE="$STATE_DIR/session"
 
+# The terminal this UI reads keys from and writes escapes to. Overridable so
+# the suite can drive the prompts without a pty.
+TERMINAL="${TIMER_TTY:-/dev/tty}"
+
 readonly SECONDS_PER_HOUR=3600
 readonly SECONDS_PER_MINUTE=60
 
@@ -234,26 +238,40 @@ render() {
   printf '\n  ^s %s   ^f finish   q quit\n' "$(toggle_hint "$state")"
 }
 
+# THE RULE for every terminal control sequence below: anything written by a
+# helper whose stdout a caller may capture goes to $TERMINAL, never to stdout.
+# prompt_line is captured with $(...), so an escape printed on its stdout is
+# appended to whatever the user typed -- which is how every tag and note once
+# ended up prefixed with raw cursor escapes, and how an empty answer came back
+# looking non-empty. The one exception is main's own screen output: its clear
+# and render's content must share a single file descriptor or they could be
+# reordered, and for main stdout IS the terminal.
 enter_raw_mode() {
   # Ctrl-S is XOFF terminal flow control, so without -ixon the keypress never
   # reaches this script at all.
   stty -echo -icanon -ixon
-  printf '\033[?25l'
+  printf '\033[?25l' >>"$TERMINAL"
 }
 
 leave_raw_mode() {
-  printf '\033[?25h'
+  printf '\033[?25h' >>"$TERMINAL"
   if [ -n "$SAVED_STTY" ]; then
     stty "$SAVED_STTY"
   fi
 }
 
-# Ask one question on the terminal, with echo and line editing restored.
+# Home the cursor and clear. Deliberately on stdout -- see the rule above.
+clear_screen() {
+  printf '\033[H\033[2J'
+}
+
+# Ask one question on the terminal, with echo and line editing restored. Its
+# stdout is exactly the answer and nothing else.
 prompt_line() {
   local label="$1" answer=''
   leave_raw_mode
-  printf '\n  %s' "$label" >/dev/tty
-  IFS= read -r answer </dev/tty || answer=''
+  printf '\n  %s' "$label" >>"$TERMINAL"
+  IFS= read -r answer <"$TERMINAL" || answer=''
   enter_raw_mode
   printf '%s' "$answer"
 }
@@ -271,12 +289,12 @@ finish_interactively() {
 
 main() {
   SAVED_STTY="$(stty -g)"
-  trap 'leave_raw_mode; printf "\n"' EXIT
+  trap 'leave_raw_mode; printf "\n" >>"$TERMINAL"' EXIT
   enter_raw_mode
 
   local key
   while :; do
-    printf '\033[H\033[2J'
+    clear_screen
     render
     key=''
     read -rsn1 -t "$REDRAW_INTERVAL_SECONDS" key || true
