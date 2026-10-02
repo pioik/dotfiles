@@ -108,10 +108,98 @@ test_pause_discards_a_sub_second_interval() {
     'the sub-second interval is discarded, not recorded'
 }
 
+# Tags of every interval in the test database, one interval per line.
+tracked_tags() {
+  timew export | jq -r '.[] | ((.tags // []) | join(","))'
+}
+
+tracked_annotations() {
+  timew export | jq -r '.[] | (.annotation // "")'
+}
+
+# A closed session of two intervals, plus the state file that covers them.
+# Built with `timew track` rather than live start/pause/resume: intervals
+# opened and closed within one second are discarded, so a live session would
+# leave nothing to tag.
+given_a_two_interval_session() {
+  timew track "$(today_at 0 5)" - "$(today_at 0 6)" >/dev/null
+  timew track "$(today_at 0 8)" - "$(today_at 0 9)" >/dev/null
+  mkdir -p "$STATE_DIR"
+  today_at 0 4 >"$STATE_FILE"
+}
+
+given_a_one_interval_session() {
+  timew track "$(today_at 0 5)" - "$(today_at 0 6)" >/dev/null
+  mkdir -p "$STATE_DIR"
+  today_at 0 4 >"$STATE_FILE"
+}
+
+test_finish_tags_every_interval_of_the_session() {
+  reset_tracking
+  skip_unless_clock_past_fixtures 'finish tags every interval' || return 0
+  given_a_two_interval_session
+  session_finish 'CN-604 review' 'reviewed the batch import MR'
+
+  assert_equal idle "$(session_state)" 'finish closes the session'
+  assert_equal 'CN-604 review
+CN-604 review' "$(tracked_tags)" 'finish tags both intervals of the session'
+  assert_equal 'reviewed the batch import MR
+reviewed the batch import MR' "$(tracked_annotations)" \
+    'finish annotates both intervals of the session'
+}
+
+test_finish_with_empty_name_leaves_intervals_untagged() {
+  reset_tracking
+  skip_unless_clock_past_fixtures 'finish with an empty name' || return 0
+  given_a_one_interval_session
+  session_finish '' 'just a note'
+
+  assert_equal idle "$(session_state)" 'finish with an empty name still closes'
+  assert_equal '' "$(tracked_tags)" 'an empty name leaves the interval untagged'
+  assert_equal 'just a note' "$(tracked_annotations)" \
+    'an empty name still records the note'
+}
+
+test_finish_with_empty_note_skips_the_annotation() {
+  reset_tracking
+  skip_unless_clock_past_fixtures 'finish with an empty note' || return 0
+  given_a_one_interval_session
+  session_finish standup ''
+
+  assert_equal standup "$(tracked_tags)" 'the tag is still applied'
+  assert_equal '' "$(tracked_annotations)" 'an empty note leaves no annotation'
+}
+
+test_finish_without_a_session_is_a_no_op() {
+  reset_tracking
+  session_finish whatever 'note'
+  assert_equal idle "$(session_state)" 'finishing nothing leaves state idle'
+  assert_equal '' "$(tracked_tags)" 'finishing nothing records no interval'
+}
+
+test_finish_only_touches_the_current_session() {
+  reset_tracking
+  skip_unless_clock_past_fixtures 'finish only touches the current session' || return 0
+  given_a_one_interval_session
+  session_finish 'first task' 'first note'
+
+  timew track "$(today_at 0 20)" - "$(today_at 0 21)" >/dev/null
+  today_at 0 19 >"$STATE_FILE"
+  session_finish 'second task' 'second note'
+
+  assert_equal 'first task
+second task' "$(tracked_tags)" 'each session keeps its own tag'
+}
+
 run_suite() {
   test_state_machine
   test_pause_keeps_session_open
   test_pause_discards_a_sub_second_interval
+  test_finish_tags_every_interval_of_the_session
+  test_finish_with_empty_name_leaves_intervals_untagged
+  test_finish_with_empty_note_skips_the_annotation
+  test_finish_without_a_session_is_a_no_op
+  test_finish_only_touches_the_current_session
 }
 
 run_suite

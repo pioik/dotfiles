@@ -78,3 +78,36 @@ session_toggle() {
     paused) session_resume ;;
   esac
 }
+
+# Ids of every interval the open session covers. Timewarrior ranks ids by
+# recency, so they shift whenever an interval opens -- collect and use them
+# within one operation, never store them.
+session_interval_ids() {
+  timew export "$(session_started_at)" - now | jq -r '.[].id | "@" + tostring'
+}
+
+# Close the session: stop the clock, then stamp the name and note onto every
+# interval the session covered. An empty name leaves the intervals untagged
+# rather than aborting; an empty note simply records no annotation.
+session_finish() {
+  local name="$1" note="$2"
+  if ! session_is_open && ! timer_is_active; then
+    return 0
+  fi
+  if timer_is_active; then
+    stop_or_discard_active_interval
+  fi
+
+  local ids=()
+  mapfile -t ids < <(session_interval_ids)
+  if [ "${#ids[@]}" -gt 0 ]; then
+    if [ -n "$name" ]; then
+      timew tag "${ids[@]}" "$name" >/dev/null
+    fi
+    if [ -n "$note" ]; then
+      timew annotate "${ids[@]}" "$note" >/dev/null
+    fi
+  fi
+
+  rm -f "$STATE_FILE"
+}
