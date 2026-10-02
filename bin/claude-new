@@ -4,6 +4,12 @@
 # directories from the tmux-sessionizer config; picking a dir prompts for a
 # session name. Sessions are tagged with the @claude_name tmux user option and
 # carry CLAUDE_SESSION_NAME in their tmux session environment.
+#
+# A session starts as a single 'claude' window running claude. It deliberately
+# does not source .tmux-sessionizer: that is the project layout, and an editor
+# started here would be pinned to the directory the agent is about to leave for a
+# worktree. Open the windows a task needs with prefix c, which inherits the
+# current pane's path.
 set -euo pipefail
 
 CONFIG_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/tmux-sessionizer/tmux-sessionizer.conf"
@@ -61,20 +67,13 @@ switch_to() {
   fi
 }
 
-hydrate() {
-  if [ -f "$2/.tmux-sessionizer" ]; then
-    tmux send-keys -t "$1" "source $2/.tmux-sessionizer" C-m
-  elif [ -f "$HOME/.tmux-sessionizer" ]; then
-    tmux send-keys -t "$1" "source $HOME/.tmux-sessionizer" C-m
-  fi
-}
-
 create_session() {
   local name="$1" dir="$2"
-  tmux new-session -ds "$name" -c "$dir" -e "CLAUDE_SESSION_NAME=$name"
+  # Dropping back into a shell keeps the session alive when claude exits.
+  tmux new-session -ds "$name" -c "$dir" -n claude -e "CLAUDE_SESSION_NAME=$name" \
+    'claude; exec $SHELL'
   tmux set-option -t "$name" @claude_name "$name"
   tmux set-environment -t "$name" CLAUDE_SESSION_NAME "$name"
-  hydrate "$name" "$dir"
 }
 
 ask_name() {
