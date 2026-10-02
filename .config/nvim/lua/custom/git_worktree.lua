@@ -1,10 +1,9 @@
 -- Switching between the worktrees of the current repository.
 --
--- Switching means: change the global cwd, start from an empty buffer list, and
--- open a file picker rooted at the new worktree. Creating and removing
--- worktrees stays in the shell -- this is a switcher, nothing more.
+-- Switching means: change the global cwd and start from an empty buffer list.
+-- Nothing is opened afterwards. Creating and removing worktrees stays in the
+-- shell -- this is a switcher, nothing more.
 
-local BRANCH_COLUMN_WIDTH = 24
 local DETACHED_LABEL = 'detached'
 
 local M = {}
@@ -28,10 +27,31 @@ function M.parse_worktrees(lines)
 end
 
 --- @param worktree table
---- @return string a fixed-width branch column followed by the worktree path
-function M.format_worktree(worktree)
-  local branch = worktree.branch or DETACHED_LABEL
-  return string.format('%-' .. BRANCH_COLUMN_WIDTH .. 's %s', branch, vim.fn.fnamemodify(worktree.path, ':~'))
+--- @return string
+local function branch_label(worktree)
+  return worktree.branch or DETACHED_LABEL
+end
+
+--- @param text string
+--- @param width integer
+--- @return string text padded to width, measured in display cells
+local function pad_right(text, width)
+  return text .. string.rep(' ', math.max(0, width - vim.fn.strdisplaywidth(text)))
+end
+
+--- Builds a formatter whose branch column fits the longest branch in the list,
+--- so the paths line up however long the branch names happen to be.
+--- @param worktrees table[]
+--- @return fun(worktree: table): string
+function M.build_formatter(worktrees)
+  local column_width = 0
+  for _, worktree in ipairs(worktrees) do
+    column_width = math.max(column_width, vim.fn.strdisplaywidth(branch_label(worktree)))
+  end
+
+  return function(worktree)
+    return pad_right(branch_label(worktree), column_width) .. ' ' .. vim.fn.fnamemodify(worktree.path, ':~')
+  end
 end
 
 --- @return table[]|nil worktrees, string|nil error
@@ -101,17 +121,18 @@ function M.pick()
     return
   end
 
+  local format_worktree = M.build_formatter(worktrees)
   Snacks.picker.pick {
     title = 'Git Worktrees',
     format = 'text',
+    -- A branch name and a path need no preview pane.
+    layout = { hidden = { 'preview' } },
     items = vim.tbl_map(function(worktree)
-      return { text = M.format_worktree(worktree), path = worktree.path }
+      return { text = format_worktree(worktree), path = worktree.path }
     end, worktrees),
     confirm = function(picker, item)
       picker:close()
-      if M.switch_to(item.path) then
-        Snacks.picker.files()
-      end
+      M.switch_to(item.path)
     end,
   }
 end

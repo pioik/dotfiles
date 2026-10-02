@@ -45,15 +45,27 @@ check_equal('leaves a detached worktree without a branch', parsed[3].branch, nil
 local bare = worktree.parse_worktrees { 'worktree /repo.git', 'bare' }
 check_equal('marks a bare repository', bare[1].bare, true)
 
--- format_worktree
-check(
-  'formats branch and path into aligned columns',
-  worktree.format_worktree { path = '/repo/feature', branch = 'feature' }:match '^feature%s+/repo/feature$' ~= nil
-)
-check(
-  'labels a detached worktree',
-  worktree.format_worktree({ path = '/repo/pinned' }):match '^detached%s' ~= nil
-)
+-- build_formatter
+local MIXED = {
+  { path = '/repo', branch = 'main' },
+  { path = '/repo/long', branch = 'refactor/controls-presenters' },
+  { path = '/repo/pinned' },
+}
+local format = worktree.build_formatter(MIXED)
+local rendered = vim.tbl_map(format, MIXED)
+
+check_equal('keeps the short branch name', rendered[1]:match '^(%S+)', 'main')
+check_equal('labels a detached worktree', rendered[3]:match '^(%S+)', 'detached')
+check('never truncates a long branch name', rendered[2]:find('refactor/controls-presenters', 1, true) == 1, rendered[2])
+
+local path_columns = vim.tbl_map(function(line)
+  return line:find '/repo'
+end, rendered)
+check_equal('starts every path in the same column', path_columns, { path_columns[1], path_columns[1], path_columns[1] })
+check_equal('sizes the column to the longest branch', path_columns[1], #'refactor/controls-presenters' + 2)
+
+local short_only = { { path = '/repo', branch = 'main' } }
+check_equal('shrinks the column when every branch is short', worktree.build_formatter(short_only)(short_only[1]), 'main /repo')
 
 -- collect_worktrees
 local outside = vim.fn.tempname()
@@ -78,6 +90,7 @@ vim.bo[dirty].modified = false
 check_equal('switches once nothing is unsaved', worktree.switch_to(target), true)
 check_equal('changes the cwd to the worktree', vim.fn.getcwd(), vim.fn.resolve(target))
 check_equal('leaves no buffers behind', worktree.find_unsaved_buffers(), {})
+check_equal('opens no file after switching', vim.api.nvim_buf_get_name(0), '')
 
 vim.fn.delete(outside, 'rf')
 vim.fn.delete(target, 'rf')
