@@ -910,13 +910,19 @@ bind-key t display-popup -E -w 60 -h 20 "~/bin/timer"
 
 - [ ] **Step 2: Reload tmux and verify the binding**
 
+Run each as a separate command (the global instructions forbid piping
+commands together):
+
 ```bash
 tmux source-file ~/.config/tmux/tmux.conf
-tmux list-keys -T prefix | grep ' t '
 ```
 
-Expected: the `display-popup` line pointing at `~/bin/timer`, with no
-remaining reference to `tt`.
+```bash
+tmux list-keys -T prefix
+```
+
+Expected: among the listed keys, `t` runs `display-popup` against
+`~/bin/timer`, with no remaining reference to `tt`.
 
 - [ ] **Step 3: Unstow the old scripts**
 
@@ -956,7 +962,7 @@ In `docs/superpowers/specs/2026-09-29-tmux-timer-design.md`, under
 "Retiring the old scripts", append:
 
 ```markdown
-Both steps were carried out on 2026-09-29. `tt`, `tt-tickets` and
+Both steps were carried out on 2026-10-02. `tt`, `tt-tickets` and
 `tt-worklog` are off `PATH`; re-stowing `~/Scripts/timetrack` brings them
 back.
 ```
