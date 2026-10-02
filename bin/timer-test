@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+# timer-test: exercises bin/timer's non-terminal functions against a throwaway
+# timewarrior database, so the suite never touches real tracked time and needs
+# no network.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+TEST_ROOT="$(mktemp -d)"
+trap 'rm -rf "$TEST_ROOT"' EXIT
+
+export TIMEWARRIORDB="$TEST_ROOT/timewarrior"
+export TIMER_STATE_DIR="$TEST_ROOT/state"
+mkdir -p "$TIMEWARRIORDB" "$TIMER_STATE_DIR"
+
+failures=0
+checks=0
+
+assert_equal() {
+  local expected="$1" actual="$2" label="$3"
+  checks=$((checks + 1))
+  if [ "$expected" = "$actual" ]; then
+    printf '  ok   %s\n' "$label"
+  else
+    printf '  FAIL %s\n         expected: %s\n         actual:   %s\n' \
+      "$label" "$expected" "$actual"
+    failures=$((failures + 1))
+  fi
+}
+
+# Fixtures are anchored to fixed times after midnight rather than to offsets
+# from now, so that `timew export today` always covers them. A run in the first
+# 70 minutes of the day cannot place them in the past, so those tests skip.
+readonly EARLIEST_FIXTURE_MINUTES=70
+readonly MINUTES_PER_HOUR=60
+
+today_at() {
+  date -v"${1}H" -v"${2}M" -v0S '+%Y-%m-%dT%H:%M:%S'
+}
+
+minutes_since_midnight() {
+  local hours minutes
+  hours="$(date '+%H')"
+  minutes="$(date '+%M')"
+  echo $((10#$hours * MINUTES_PER_HOUR + 10#$minutes))
+}
+
+# Fixtures at fixed clock times need the day to have advanced past them.
+skip_unless_clock_past_fixtures() {
+  local label="$1"
+  if [ "$(minutes_since_midnight)" -lt "$EARLIEST_FIXTURE_MINUTES" ]; then
+    printf '  skip %s (needs the clock past 01:10)\n' "$label"
+    return 1
+  fi
+  return 0
+}
+
+# Drop every interval so each test starts from a known-empty database.
+reset_tracking() {
+  if timer_is_active; then
+    timew cancel >/dev/null 2>&1 || true
+  fi
+  rm -rf "$TIMEWARRIORDB"
+  mkdir -p "$TIMEWARRIORDB"
+  rm -f "$STATE_FILE"
+}
+
+# shellcheck source=/dev/null
+source "$SCRIPT_DIR/timer"
+
+test_state_machine() {
+  reset_tracking
+  assert_equal idle "$(session_state)" 'state is idle with no session'
+
+  session_toggle
+  assert_equal running "$(session_state)" 'toggle from idle starts tracking'
+
+  session_toggle
+  assert_equal paused "$(session_state)" 'toggle while running pauses'
+
+  session_toggle
+  assert_equal running "$(session_state)" 'toggle while paused resumes'
+}
+
+test_pause_keeps_session_open() {
+  reset_tracking
+  session_start
+  local started_at
+  started_at="$(session_started_at)"
+  session_pause
+  assert_equal open "$(session_is_open && echo open || echo closed)" \
+    'pause leaves the session open'
+  assert_equal "$started_at" "$(session_started_at)" \
+    'pause preserves the session start timestamp'
+}
+
+run_suite() {
+  test_state_machine
+  test_pause_keeps_session_open
+}
+
+run_suite
+printf '\n%d checks, %d failures\n' "$checks" "$failures"
+[ "$failures" -eq 0 ]
