@@ -1,0 +1,151 @@
+#!/usr/bin/env bash
+# tmux-claude-cwd-test: exercises bin/tmux-claude-cwd against a throwaway
+# session-state directory, so the suite never reads the real one and needs no
+# running tmux server.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+RESOLVER="$SCRIPT_DIR/tmux-claude-cwd"
+
+TEST_ROOT="$(mktemp -d)"
+trap 'rm -rf "$TEST_ROOT"' EXIT
+
+export CLAUDE_SESSIONS_DIR="$TEST_ROOT/sessions"
+
+failures=0
+checks=0
+
+assert_equal() {
+  local expected="$1" actual="$2" label="$3"
+  checks=$((checks + 1))
+  if [ "$expected" = "$actual" ]; then
+    printf '  ok   %s\n' "$label"
+  else
+    printf '  FAIL %s\n         expected: %s\n         actual:   %s\n' \
+      "$label" "$expected" "$actual"
+    failures=$((failures + 1))
+  fi
+}
+
+reset_state() {
+  rm -rf "$CLAUDE_SESSIONS_DIR"
+  mkdir -p "$CLAUDE_SESSIONS_DIR"
+}
+
+# Writes one session-state file shaped like the ones claude-session-hook emits.
+write_session() {
+  local sid="$1" pane="$2" cwd="$3" updated_at="$4"
+  /usr/bin/jq -n \
+    --arg sid "$sid" \
+    --arg pane "$pane" \
+    --arg cwd "$cwd" \
+    --argjson updated_at "$updated_at" \
+    '{session_id: $sid, pane: $pane, cwd: $cwd, updated_at: $updated_at,
+      state: "working"}' \
+    > "$CLAUDE_SESSIONS_DIR/$sid.json"
+}
+
+test_missing_state_dir_falls_back() {
+  rm -rf "$CLAUDE_SESSIONS_DIR"
+  assert_equal "$TEST_ROOT" "$("$RESOLVER" '%1' "$TEST_ROOT")" \
+    'no state directory falls back'
+}
+
+test_empty_state_dir_falls_back() {
+  reset_state
+  assert_equal "$TEST_ROOT" "$("$RESOLVER" '%1' "$TEST_ROOT")" \
+    'empty state directory falls back'
+}
+
+test_unknown_pane_falls_back() {
+  reset_state
+  write_session claude-a '%1' "$TEST_ROOT" 100
+  assert_equal "$TEST_ROOT" "$("$RESOLVER" '%2' "$TEST_ROOT")" \
+    'pane without a session falls back'
+}
+
+test_known_pane_resolves_to_its_cwd() {
+  reset_state
+  local worktree="$TEST_ROOT/repo/.claude-worktrees/feat-x"
+  mkdir -p "$worktree"
+  write_session claude-a '%1' "$worktree" 100
+  assert_equal "$worktree" "$("$RESOLVER" '%1' "$TEST_ROOT")" \
+    'pane with a session resolves to its cwd'
+}
+
+# Two sessions in one repo must never see each other's worktree: the pane id is
+# the only key, so the project directory they share is irrelevant.
+test_sibling_panes_resolve_independently() {
+  reset_state
+  local x="$TEST_ROOT/repo/.claude-worktrees/feat-x"
+  local y="$TEST_ROOT/repo/.claude-worktrees/feat-y"
+  mkdir -p "$x" "$y"
+  write_session claude-a '%1' "$x" 100
+  write_session claude-b '%2' "$y" 100
+  assert_equal "$x" "$("$RESOLVER" '%1' "$TEST_ROOT")" \
+    'first pane resolves to its own worktree'
+  assert_equal "$y" "$("$RESOLVER" '%2' "$TEST_ROOT")" \
+    'second pane resolves to its own worktree'
+}
+
+test_deleted_cwd_falls_back() {
+  reset_state
+  write_session claude-a '%1' "$TEST_ROOT/repo/.claude-worktrees/removed" 100
+  assert_equal "$TEST_ROOT" "$("$RESOLVER" '%1' "$TEST_ROOT")" \
+    'session whose cwd was removed falls back'
+}
+
+test_empty_cwd_falls_back() {
+  reset_state
+  write_session claude-a '%1' '' 100
+  assert_equal "$TEST_ROOT" "$("$RESOLVER" '%1' "$TEST_ROOT")" \
+    'session with an empty cwd falls back'
+}
+
+# A session that crashed never fires SessionEnd, so its file lingers. After a
+# tmux server restart pane ids begin at %0 again and the corpse can collide
+# with a live session; the newer timestamp has to win.
+test_stale_entry_loses_to_live_entry() {
+  reset_state
+  local stale="$TEST_ROOT/repo/.claude-worktrees/abandoned"
+  local live="$TEST_ROOT/repo/.claude-worktrees/current"
+  mkdir -p "$stale" "$live"
+  write_session claude-crashed '%1' "$stale" 100
+  write_session claude-live '%1' "$live" 200
+  assert_equal "$live" "$("$RESOLVER" '%1' "$TEST_ROOT")" \
+    'newest session for a reused pane id wins'
+}
+
+test_malformed_state_file_is_ignored() {
+  reset_state
+  printf 'not json at all' > "$CLAUDE_SESSIONS_DIR/broken.json"
+  local worktree="$TEST_ROOT/repo/.claude-worktrees/feat-x"
+  mkdir -p "$worktree"
+  write_session claude-a '%1' "$worktree" 100
+  assert_equal "$worktree" "$("$RESOLVER" '%1' "$TEST_ROOT")" \
+    'a malformed state file does not break the lookup'
+}
+
+test_missing_pane_argument_falls_back() {
+  reset_state
+  write_session claude-a '%1' "$TEST_ROOT" 100
+  assert_equal "$TEST_ROOT" "$("$RESOLVER" '' "$TEST_ROOT")" \
+    'empty pane argument falls back'
+}
+
+run_suite() {
+  test_missing_state_dir_falls_back
+  test_empty_state_dir_falls_back
+  test_unknown_pane_falls_back
+  test_known_pane_resolves_to_its_cwd
+  test_sibling_panes_resolve_independently
+  test_deleted_cwd_falls_back
+  test_empty_cwd_falls_back
+  test_stale_entry_loses_to_live_entry
+  test_malformed_state_file_is_ignored
+  test_missing_pane_argument_falls_back
+}
+
+run_suite
+printf '\n%d checks, %d failures\n' "$checks" "$failures"
+[ "$failures" -eq 0 ]

@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+# tmux-claude-cwd: prints the directory a new shell summoned from a pane should
+# open in.
+#
+# tmux's #{pane_current_path} reports the cwd of the pane's foreground process,
+# and the claude process never chdir's -- it tracks its working directory
+# internally. So the pane keeps pointing at the directory the session launched
+# in even after Claude moved into a git worktree or cd'd elsewhere, and a new
+# window lands on the wrong checkout.
+#
+# claude-session-hook records each session's live cwd keyed by its pane, so the
+# pane the key was pressed in resolves to the directory Claude is actually
+# working in. Panes running anything but Claude have no entry and fall back to
+# the path tmux reported, which is the behaviour they always had.
+#
+# Usage: tmux-claude-cwd <pane-id> <fallback-dir>
+set -euo pipefail
+
+pane="${1:-}"
+fallback="${2:-$HOME}"
+
+STATE_DIR="${CLAUDE_SESSIONS_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/claude-sessions}"
+JQ="${JQ:-/usr/bin/jq}"
+
+# Reads one state file, printing "<updated_at>\t<cwd>" if it belongs to the
+# pane. Each file is read on its own because a half-written or corrupt one
+# would otherwise abort a combined pass and hide every later session.
+pane_entry_in() {
+  "$JQ" -r --arg pane "$pane" '
+    select(.pane == $pane and (.cwd // "") != "")
+    | "\(.updated_at // 0)\t\(.cwd)"
+  ' "$1" 2>/dev/null
+}
+
+# A crashed session never fires SessionEnd, so its state file lingers. Pane ids
+# restart at %0 when the tmux server does, so a corpse can carry the pane id of
+# a live session; the newest entry is the live one, because SessionStart stamps
+# it the moment the session launches.
+newest_cwd_for_pane() {
+  local file entry stamp newest_stamp=-1 newest_cwd=""
+  for file in "$STATE_DIR"/*.json; do
+    [ -f "$file" ] || continue
+    entry="$(pane_entry_in "$file")" || continue
+    [ -n "$entry" ] || continue
+    stamp="${entry%%$'\t'*}"
+    case "$stamp" in
+      '' | *[!0-9]*) continue ;;
+    esac
+    if [ "$stamp" -gt "$newest_stamp" ]; then
+      newest_stamp="$stamp"
+      newest_cwd="${entry#*$'\t'}"
+    fi
+  done
+  printf '%s' "$newest_cwd"
+}
+
+resolved=""
+if [ -n "$pane" ] && [ -d "$STATE_DIR" ]; then
+  resolved="$(newest_cwd_for_pane || true)"
+fi
+
+if [ -n "$resolved" ] && [ -d "$resolved" ]; then
+  printf '%s\n' "$resolved"
+else
+  printf '%s\n' "$fallback"
+fi
