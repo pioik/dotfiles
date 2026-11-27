@@ -8,6 +8,34 @@ NOW="${CLAUDE_SESSIONS_NOW:-$(date +%s)}"
 
 RED=$'\e[31m'; YEL=$'\e[33m'; BLU=$'\e[34m'; GRY=$'\e[90m'; RST=$'\e[0m'
 
+# Sessions started by claude-new carry CLAUDE_SESSION_NAME, which the hook
+# records as .name; ad-hoc sessions have none. FILTER_FILE holds the current
+# mode ("named" or "all") so the fzf reload and this script agree on it.
+FILTER_FILE="${CLAUDE_PICKER_FILTER:-}"
+
+read_filter() {
+  if [ -n "$FILTER_FILE" ] && [ -s "$FILTER_FILE" ]; then
+    cat "$FILTER_FILE"
+  else
+    echo named
+  fi
+}
+
+header_for() {
+  case "$1" in
+    all) printf 'all  [⏎ jump  ^f named  ^x kill  ^k kill ad-hoc  ^c new]' ;;
+    *)   printf 'named  [⏎ jump  ^f all  ^x kill  ^k kill ad-hoc  ^c new]' ;;
+  esac
+}
+
+# emitted into fzf by the ctrl-f transform binding
+toggle_filter() {
+  local mode
+  if [ "$(read_filter)" = all ]; then mode=named; else mode=all; fi
+  printf '%s' "$mode" > "$FILTER_FILE"
+  printf 'reload(%s --rows)+change-header(%s)' "$0" "$(header_for "$mode")"
+}
+
 state_rank() {
   case "$1" in
     needs-you) echo 0 ;;
@@ -52,6 +80,7 @@ clip_pad() {
 build_rows() {
   [ -d "$STATE_DIR" ] || return 0
   local live; live="$(live_panes)"
+  local mode; mode="$(read_filter)"
   local f
   for f in "$STATE_DIR"/*.json; do
     [ -e "$f" ] || continue
@@ -64,6 +93,7 @@ build_rows() {
     state="$("$JQ" -r '.state // "idle"' "$f")"
     project="$("$JQ" -r '.project // "?"' "$f")"
     name="$("$JQ" -r '.name // ""' "$f")"
+    [ "$mode" = all ] || [ -n "$name" ] || continue
     label="${name:-$project}"
     prompt="$("$JQ" -r '.prompt // ""' "$f")"
     updated="$("$JQ" -r '.updated_at // 0' "$f")"
@@ -89,6 +119,61 @@ watch_pane() {
   done
 }
 
+# A claude-new session owns its whole tmux session, so take that down; an ad-hoc
+# one is only a pane in somebody else's session, so take down just its window.
+kill_target() {
+  local pane="$1"
+  [ -n "$pane" ] || return 0
+  local sess
+  sess="$(tmux display-message -p -t "$pane" '#{session_name}' 2>/dev/null || true)"
+  [ -n "$sess" ] || return 0
+  if [ -n "$(tmux show-options -t "$sess" -qv @claude_name 2>/dev/null)" ]; then
+    tmux kill-session -t "$sess" 2>/dev/null || true
+  else
+    tmux kill-window -t "$pane" 2>/dev/null || true
+  fi
+}
+
+# live panes of sessions that claude-new did not create
+unnamed_panes() {
+  [ -d "$STATE_DIR" ] || return 0
+  local live; live="$(live_panes)"
+  local f pane name
+  for f in "$STATE_DIR"/*.json; do
+    [ -e "$f" ] || continue
+    pane="$("$JQ" -r '.pane // ""' "$f")"
+    [ -n "$pane" ] || continue
+    grep -qxF "$pane" <<<"$live" || continue
+    name="$("$JQ" -r '.name // ""' "$f")"
+    [ -z "$name" ] || continue
+    printf '%s\n' "$pane"
+  done
+}
+
+# runs under fzf's execute, so it owns the terminal and can prompt
+kill_unnamed() {
+  local panes count
+  panes="$(unnamed_panes)"
+  count="$(grep -c . <<<"$panes" || true)"
+  if [ "$count" -eq 0 ]; then
+    echo "No ad-hoc sessions to kill."
+    sleep 1
+    return 0
+  fi
+  printf 'Kill %s ad-hoc session(s)? [y/N] ' "$count"
+  local answer=""
+  read -r answer || true
+  case "$answer" in
+    y|Y) ;;
+    *) return 0 ;;
+  esac
+  local pane
+  while read -r pane; do
+    [ -n "$pane" ] || continue
+    tmux kill-window -t "$pane" 2>/dev/null || true
+  done <<<"$panes"
+}
+
 jump() {
   local pane="$1"
   local sess
@@ -104,10 +189,17 @@ jump() {
 
 main() {
   local sel
+  FILTER_FILE="$(mktemp -t claude-picker-filter)"
+  export CLAUDE_PICKER_FILTER="$FILTER_FILE"
+  trap 'rm -f "$FILTER_FILE"' EXIT
+  printf 'named' > "$FILTER_FILE"
   sel="$(build_rows | fzf --ansi --delimiter '\t' --with-nth=3 --nth=-1 \
       --preview "$0 --watch {2}" --preview-window 'right,50%,follow' \
-      --bind 'ctrl-c:become(~/bin/claude-new)' \
-      --prompt 'claude> ' --header 'Claude sessions  (enter: jump  ctrl-c: new session)')" || exit 0
+      --bind "ctrl-f:transform($0 --toggle)" \
+      --bind "ctrl-x:execute-silent($0 --kill {2})+reload($0 --rows)" \
+      --bind "ctrl-k:execute($0 --kill-unnamed)+reload($0 --rows)" \
+      --bind "ctrl-c:become(rm -f '$FILTER_FILE'; ~/bin/claude-new)" \
+      --prompt 'claude> ' --header "$(header_for named)")" || exit 0
   [ -n "$sel" ] || exit 0
   local pane; pane="$(printf '%s' "$sel" | cut -f2)"
   jump "$pane"
@@ -115,6 +207,9 @@ main() {
 
 case "${1:-}" in
   --rows)    build_rows ;;
+  --toggle)  toggle_filter ;;
+  --kill)    kill_target "${2:-}" ;;
+  --kill-unnamed) kill_unnamed ;;
   --watch)   watch_pane "${2:-}" ;;
   --jump)    jump "${2:-}" ;;
   *)         main ;;
