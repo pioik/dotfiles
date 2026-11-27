@@ -1623,6 +1623,18 @@ test_resume_existing_session_just_switches() {
   assert_equal '0' "$status" 'exits 0'
   assert_equal '' "$(new_session_line)" 'no second session created'
   assert_equal "switch-client | -t | $LIFECYCLE_ID" "$(tail -n 1 "$TMUX_LOG")" 'switches to the existing session'
+  assert_equal 'false' "$(manifest_get "$LIFECYCLE_ID" .parked)" 'parked cleared'
+}
+
+test_parked_adhoc_task_survives_end() {
+  reset_cli_state
+  local id
+  id="$(make_adhoc "$TEST_SESSION_ID" work)"
+  write_state_file "$TEST_SESSION_ID" '%7' working
+  STUB_SESSIONS='work' STUB_LIVE_PANES='%7' "$TASK_BIN" park "$id"
+  assert_equal 'true|false' "$(manifest_get "$id" '"\(.parked)|\(.ephemeral)"')" 'parking keeps the task'
+  "$TASK_BIN" _end "$TEST_SESSION_ID"
+  assert_file "$CLAUDE_TASKS_DIR/$id.json" 'SessionEnd does not archive a parked ad hoc task'
 }
 
 test_done_removes_safe_keeps_unsafe() {
@@ -1848,6 +1860,7 @@ TEST_FUNCTIONS=(
   test_resume_falls_back_to_fresh_claude
   test_resume_adhoc_gets_own_session
   test_resume_existing_session_just_switches
+  test_parked_adhoc_task_survives_end
   test_done_removes_safe_keeps_unsafe
   test_done_archives_when_all_removed
   test_done_refreshes_before_checking

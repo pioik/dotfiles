@@ -52,12 +52,13 @@ kill_task() {
 }
 
 # The manifest is written before the kill: run from inside the task's own
-# session, the kill ends this very process.
+# session, the kill ends this very process. Parking means "keep this", so an
+# ad hoc task stops being ephemeral and survives its SessionEnd.
 cmd_park() {
   require_arg_count 1 1 "$#"
   local id="$1"
   manifest_valid_id "$id" || exit 1
-  manifest_update "$id" '.parked = true' || exit 1
+  manifest_update "$id" '.parked = true | .ephemeral = false' || exit 1
   kill_task "$id" || die "could not kill the tmux session or window of $id"
 }
 
@@ -117,6 +118,7 @@ cmd_resume() {
   session="$(resume_session_name "$id")" || exit 1
   if "$TASK_TMUX" has-session -t "$(exact_session "$session")" 2>/dev/null; then
     printf 'task: tmux session %s already exists; switching to it\n' "$session" >&2
+    manifest_update "$id" '.parked = false' || exit 1
     switch_to "$session"
     return
   fi
