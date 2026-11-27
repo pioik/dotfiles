@@ -1050,8 +1050,13 @@ test_ls_cleans_orphaned_state_files() {
 test_ls_keeps_state_files_when_tmux_fails() {
   reset_cli_state
   write_state_file "$OTHER_SESSION_ID" '%2' working
-  STUB_LIST_PANES_FAIL=1 "$TASK_BIN" ls --json >/dev/null
+  local adhoc rows
+  adhoc="$(make_adhoc "$TEST_SESSION_ID")"
+  write_state_file "$TEST_SESSION_ID" '%1' working
+  rows="$(STUB_LIST_PANES_FAIL=1 "$TASK_BIN" ls --json)"
   assert_file "$CLAUDE_SESSIONS_DIR/$OTHER_SESSION_ID.json" 'no state file deleted without a pane list'
+  assert_file "$CLAUDE_TASKS_DIR/$adhoc.json" 'no ephemeral manifest archived without a pane list'
+  assert_equal "$adhoc" "$("$JQ" -r 'select(.id != "") | .id' <<<"$rows")" 'the ephemeral task is still listed'
 }
 
 test_ls_archives_orphaned_ephemeral() {

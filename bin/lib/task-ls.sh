@@ -17,7 +17,8 @@ JQ_REPO_KEYS='def repo_keys: .primary as $primary
 
 # One line per manifest or live session: "archive\t<id>" for an ephemeral
 # manifest whose pane is gone, else "row\t<json>". A manifest is live when the
-# state file of its session_id names a pane tmux still lists. With $prune,
+# state file of its session_id names a pane tmux still lists. $prune is true
+# only when tmux listed its panes: without it nothing is archived, and with it
 # also "prune\t<session-id>" for a state file whose pane is gone and whose
 # session no manifest links (linked ones feed dormant rows).
 LS_FILTER="$JQ_REPO_KEYS"'
@@ -31,7 +32,7 @@ def pane_live($live): (.pane // "") as $pane | $pane != "" and any($live[]; . ==
 | ([$all[] | (.session_id // empty), (.previous_session_ids // [])[]]) as $registered
 | ($all[] | (if .session_id then $by_session[.session_id] else null end) as $state
    | (($state // {}) | pane_live($live)) as $is_live
-   | if .ephemeral == true and ($is_live | not) then "archive\t\(.id)"
+   | if $prune and .ephemeral == true and ($is_live | not) then "archive\t\(.id)"
      else "row\t" + ({
        id, title: (.title // $state.title // .primary // ""),
        ticket: (.ticket // $state.ticket // ""), prio, tags: (.tags // []),
@@ -86,7 +87,7 @@ prune_state_file() {
 }
 
 # Archives orphaned ephemeral manifests and deletes orphaned state files (only
-# when tmux listed its panes, so a tmux hiccup deletes nothing), then prints
+# when tmux listed its panes, so a tmux hiccup archives and deletes nothing), then prints
 # one JSON row per line.
 ls_json() {
   local merged kind payload panes prune=true rows=()
