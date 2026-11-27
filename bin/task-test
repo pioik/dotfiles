@@ -1247,6 +1247,14 @@ test_filter_command_reads_and_writes_the_filter_file() {
   printf '0\n' | "$TASK_BIN" filter
   assert_equal '|' "$("$TASK_BIN" filter --get)" '0 then enter clears'
   assert_equal '' "$(find "$XDG_CACHE_HOME/claude-tasks" -name 'filter.*')" 'no temp files left behind'
+  local failing_mv_dir="$TEST_ROOT/stubs/failing-mv" status=0
+  mkdir -p "$failing_mv_dir"
+  printf '#!/usr/bin/env bash\nexit 1\n' >"$failing_mv_dir/mv"
+  chmod +x "$failing_mv_dir/mv"
+  printf 'h\n' | PATH="$failing_mv_dir:$PATH" "$TASK_BIN" filter 2>/dev/null || status=$?
+  assert_equal '1' "$status" 'a failed write fails the filter command'
+  assert_equal '|' "$("$TASK_BIN" filter --get)" 'a failed write keeps the old filter'
+  assert_equal '' "$(find "$XDG_CACHE_HOME/claude-tasks" -name 'filter.*')" 'a failed write leaves no temp file'
   unset XDG_CACHE_HOME
 }
 

@@ -349,12 +349,10 @@ filter_state() {
 
 # Replaces the filter file atomically so a reader never sees a half-written one.
 write_filter_state() {
-  local file temp
+  local file
   file="$(filter_file)"
   mkdir -p "$(dirname "$file")"
-  temp="$(mktemp "$file.XXXXXX")"
-  printf '%s\n' "$1" >"$temp"
-  mv "$temp" "$file"
+  printf '%s\n' "$1" | atomic_write "$file"
 }
 
 cmd_filter() {
@@ -366,7 +364,7 @@ cmd_filter() {
     *) usage ;;
   esac
   state="$(screen_run filter 'filter' "$(filter_state)")" || exit 1
-  write_filter_state "$state"
+  write_filter_state "$state" || die "could not save the filter to $(filter_file)"
 }
 
 # --- open ------------------------------------------------------------------------
