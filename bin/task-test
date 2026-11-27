@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# task-test: exercises bin/lib/task-manifest.sh against a throwaway manifest
-# directory, so the suite never touches real task state and needs no tmux.
+# task-test: exercises bin/lib/task-manifest.sh and bin/lib/task-worktree.sh
+# against a throwaway manifest directory and throwaway git repos, so the suite
+# never touches real task state or worktrees, needs no network and no tmux.
 #
 # To add tests: write a test_* function, then append it to TEST_FUNCTIONS.
 set -euo pipefail
@@ -11,6 +12,8 @@ trap 'rm -rf "$TEST_ROOT"' EXIT
 
 # shellcheck source=lib/task-manifest.sh
 source "$SCRIPT_DIR/lib/task-manifest.sh"
+# shellcheck source=lib/task-worktree.sh
+source "$SCRIPT_DIR/lib/task-worktree.sh"
 
 CONCURRENT_WRITERS=20
 STALE_LOCK_AGE_SECONDS=60
@@ -318,6 +321,300 @@ test_all_json_lists_active_only() {
   assert_equal 't-aaaaaa' "$(manifest_ids)" 'ids lists active only'
 }
 
+# --- worktree library -------------------------------------------------------
+
+FIXTURE_REPO_KEY='api-server'
+FIXTURE_TASK_ID='t-aaaaaa'
+FIXTURE_BRANCH='feat/x'
+NO_MERGED_MR_TEXT='No merged merge requests match your search in group/api-server.'
+
+# Isolates git from the user's global and system config (hooks, signing, ...).
+setup_git_sandbox() {
+  export GIT_CONFIG_NOSYSTEM=1
+  export GIT_CONFIG_GLOBAL="$TEST_ROOT/gitconfig"
+  git config --global user.name 'Task Test'
+  git config --global user.email 'task-test@example.invalid'
+  git config --global init.defaultBranch main
+  git config --global commit.gpgsign false
+  git config --global protocol.file.allow always
+  git config --global advice.detachedHead false
+  write_glab_stubs
+}
+
+# Stubs log their arguments and cwd to $GLAB_LOG. The merged stub reports one
+# merged MR for the requested branch at $STUB_MR_SHA (default: the cwd's HEAD).
+write_glab_stubs() {
+  local stub_dir="$TEST_ROOT/stubs"
+  export GLAB_LOG="$TEST_ROOT/glab.log"
+  mkdir -p "$stub_dir"
+  cat >"$stub_dir/glab-merged" <<'STUB'
+#!/usr/bin/env bash
+printf '%s|%s\n' "$PWD" "$*" >>"$GLAB_LOG"
+branch=''
+while [ "$#" -gt 0 ]; do
+  [ "$1" = '--source-branch' ] && branch="$2"
+  shift
+done
+sha="${STUB_MR_SHA:-$(git rev-parse HEAD)}"
+printf '[{"iid":1,"state":"merged","source_branch":"%s","sha":"%s"}]\n' "$branch" "$sha"
+STUB
+  printf '#!/usr/bin/env bash\nprintf "%%s|%%s\\n" "$PWD" "$*" >>"$GLAB_LOG"\nprintf "[]\\n"\n' \
+    >"$stub_dir/glab-none"
+  printf '#!/usr/bin/env bash\nprintf "%%s\\n\\n\\n" "%s"\n' "$NO_MERGED_MR_TEXT" >"$stub_dir/glab-text"
+  printf '#!/usr/bin/env bash\nexit 1\n' >"$stub_dir/glab-failing"
+  chmod +x "$stub_dir"/glab-*
+  GLAB_STUB_DIR="$stub_dir"
+}
+
+# A bare origin with one commit on main, and a clone of it at $FIXTURE_MAIN.
+reset_git_fixture() {
+  local base="$TEST_ROOT/git"
+  rm -rf "$base" "$GLAB_LOG"
+  mkdir -p "$base"
+  FIXTURE_ORIGIN="$base/origin.git"
+  FIXTURE_MAIN="$base/$FIXTURE_REPO_KEY"
+  export CLAUDE_WORKTREES_ROOT="$base/worktrees"
+  export TASK_GLAB="$GLAB_STUB_DIR/glab-none"
+  unset STUB_MR_SHA
+  git init -q --bare "$FIXTURE_ORIGIN"
+  git clone -q "$FIXTURE_ORIGIN" "$FIXTURE_MAIN" 2>/dev/null
+  commit_file "$FIXTURE_MAIN" README
+  git -C "$FIXTURE_MAIN" push -q -u origin main
+  git -C "$FIXTURE_MAIN" remote set-head origin main
+}
+
+commit_file() {
+  local repo="$1" name="$2"
+  printf '%s\n' "$name" >>"$repo/$name"
+  git -C "$repo" add "$name"
+  git -C "$repo" commit -q -m "add $name"
+}
+
+# Leases the fixture worktree; sets LEASED_PATH and LEASED_START.
+lease_fixture_worktree() {
+  local output
+  output="$(worktree_lease "$FIXTURE_MAIN" "$FIXTURE_TASK_ID")"
+  LEASED_PATH="${output%%$'\t'*}"
+  LEASED_START="${output#*$'\t'}"
+}
+
+# Commits on a new branch in the leased worktree and pushes it upstream.
+push_fixture_branch() {
+  git -C "$LEASED_PATH" switch -q -c "$FIXTURE_BRANCH"
+  commit_file "$LEASED_PATH" feature
+  git -C "$LEASED_PATH" push -q -u origin "$FIXTURE_BRANCH" 2>/dev/null
+}
+
+# Simulates a merged MR whose source branch was deleted on the remote.
+delete_fixture_branch_on_origin() {
+  git -C "$FIXTURE_ORIGIN" branch -q -D "$FIXTURE_BRANCH"
+  worktree_refresh_remote "$LEASED_PATH"
+}
+
+# Prints "<status>:<reason>" for worktree_unsafe_reason.
+unsafe_verdict() {
+  local reason status=0
+  reason="$(worktree_unsafe_reason "$@" 2>/dev/null)" || status=$?
+  printf '%s:%s\n' "$status" "$reason"
+}
+
+registered_worktree_count() {
+  git -C "$FIXTURE_MAIN" worktree list --porcelain | grep -c '^worktree '
+}
+
+expected_lease_path() {
+  printf '%s/%s-%s\n' "$CLAUDE_WORKTREES_ROOT" "$FIXTURE_REPO_KEY" "$FIXTURE_TASK_ID"
+}
+
+test_default_branch_prefers_origin_head() {
+  reset_git_fixture
+  assert_equal 'origin/main' "$(default_branch "$FIXTURE_MAIN")" 'origin/HEAD target'
+  git -C "$FIXTURE_MAIN" remote set-head origin -d
+  git -C "$FIXTURE_MAIN" branch -q -m main master
+  assert_equal 'origin/main' "$(default_branch "$FIXTURE_MAIN")" 'falls back to origin/main'
+  git -C "$FIXTURE_MAIN" remote remove origin
+  assert_equal 'master' "$(default_branch "$FIXTURE_MAIN")" 'falls back to local master'
+}
+
+test_lease_creates_detached_worktree_at_default() {
+  reset_git_fixture
+  local other="$TEST_ROOT/git/other" origin_main
+  git clone -q "$FIXTURE_ORIGIN" "$other"
+  commit_file "$other" upstream-change
+  git -C "$other" push -q origin main
+  origin_main="$(git -C "$other" rev-parse HEAD)"
+  lease_fixture_worktree
+  assert_equal "$(expected_lease_path)" "$LEASED_PATH" 'path is <root>/<repo>-<id>'
+  assert_equal "$origin_main" "$LEASED_START" 'start commit is the freshly fetched default'
+  assert_equal "$origin_main" "$(git -C "$LEASED_PATH" rev-parse HEAD)" 'worktree checked out at start'
+  assert_equal '1' "$(status_of git -C "$LEASED_PATH" symbolic-ref -q HEAD)" 'HEAD is detached'
+  assert_equal '2' "$(registered_worktree_count)" 'worktree registered'
+}
+
+test_lease_without_origin_fails_cleanly() {
+  reset_git_fixture
+  git -C "$FIXTURE_MAIN" remote remove origin
+  local message status=0
+  message="$(worktree_lease "$FIXTURE_MAIN" "$FIXTURE_TASK_ID" 2>&1)" || status=$?
+  assert_equal '1' "$status" 'lease without origin fails'
+  assert_matches 'origin' "$message" 'message names the missing remote'
+  assert_no_file "$CLAUDE_WORKTREES_ROOT" 'worktree root not created'
+  assert_equal '1' "$(registered_worktree_count)" 'no worktree registered'
+}
+
+test_lease_fetch_failure_fails_cleanly() {
+  reset_git_fixture
+  git -C "$FIXTURE_MAIN" remote set-url origin "$TEST_ROOT/git/no-such-origin.git"
+  local message status=0
+  message="$(worktree_lease "$FIXTURE_MAIN" "$FIXTURE_TASK_ID" 2>&1)" || status=$?
+  assert_equal '1' "$status" 'lease fails when fetch fails'
+  assert_matches 'fetch' "$message" 'message names the fetch'
+  assert_no_file "$(expected_lease_path)" 'no worktree dir created'
+  assert_equal '1' "$(registered_worktree_count)" 'no worktree registered'
+}
+
+test_lease_refuses_existing_path() {
+  reset_git_fixture
+  local path
+  path="$(expected_lease_path)"
+  mkdir -p "$path"
+  printf 'keep\n' >"$path/stranger.txt"
+  local message status=0
+  message="$(worktree_lease "$FIXTURE_MAIN" "$FIXTURE_TASK_ID" 2>&1)" || status=$?
+  assert_equal '1' "$status" 'lease over existing path fails'
+  assert_matches 'already exists' "$message" 'message explains refusal'
+  assert_equal 'keep' "$(cat "$path/stranger.txt")" 'existing content untouched'
+  assert_equal '1' "$(registered_worktree_count)" 'no worktree registered'
+}
+
+test_lease_failure_leaves_nothing_behind() {
+  reset_git_fixture
+  git -C "$FIXTURE_MAIN" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/gone
+  assert_equal '1' "$(status_of worktree_lease "$FIXTURE_MAIN" "$FIXTURE_TASK_ID")" 'lease at a dangling default fails'
+  assert_no_file "$(expected_lease_path)" 'no worktree dir left behind'
+  assert_equal '1' "$(registered_worktree_count)" 'no worktree registered'
+}
+
+test_lease_rejects_invalid_id() {
+  reset_git_fixture
+  assert_equal '1' "$(status_of worktree_lease "$FIXTURE_MAIN" '../escape')" 'path-like id rejected'
+  assert_no_file "$CLAUDE_WORKTREES_ROOT" 'nothing created'
+}
+
+test_safe_when_untouched() {
+  reset_git_fixture
+  lease_fixture_worktree
+  assert_equal '0:' "$(unsafe_verdict "$LEASED_PATH" "$LEASED_START")" 'fresh worktree is safe'
+}
+
+test_safe_when_pushed() {
+  reset_git_fixture
+  lease_fixture_worktree
+  push_fixture_branch
+  assert_equal '0:' "$(unsafe_verdict "$LEASED_PATH" "$LEASED_START")" 'pushed branch is safe'
+}
+
+test_safe_when_upstream_gone_and_mr_merged() {
+  reset_git_fixture
+  lease_fixture_worktree
+  push_fixture_branch
+  delete_fixture_branch_on_origin
+  export TASK_GLAB="$GLAB_STUB_DIR/glab-merged"
+  assert_equal '0:' "$(unsafe_verdict "$LEASED_PATH" "$LEASED_START")" 'merged MR makes it safe'
+  assert_matches "--merged" "$(cat "$GLAB_LOG")" 'glab asked for merged MRs'
+  assert_matches "--source-branch $FIXTURE_BRANCH" "$(cat "$GLAB_LOG")" 'glab filtered by branch'
+  assert_matches "^$(cd "$LEASED_PATH" && pwd)\|" "$(cat "$GLAB_LOG")" 'glab ran inside the worktree'
+}
+
+test_unsafe_when_upstream_gone_and_no_mr() {
+  reset_git_fixture
+  lease_fixture_worktree
+  push_fixture_branch
+  delete_fixture_branch_on_origin
+  assert_equal '1:unpushed' "$(unsafe_verdict "$LEASED_PATH" "$LEASED_START")" 'no MR is unpushed'
+  export TASK_GLAB="$GLAB_STUB_DIR/glab-text"
+  assert_equal '1:unpushed' "$(unsafe_verdict "$LEASED_PATH" "$LEASED_START")" \
+    'glab "no merged MRs" text is not a merged MR'
+  export TASK_GLAB="$GLAB_STUB_DIR/glab-failing"
+  assert_equal '1:unpushed' "$(unsafe_verdict "$LEASED_PATH" "$LEASED_START")" 'failing glab is unpushed'
+}
+
+test_unsafe_when_commits_follow_the_merged_mr() {
+  reset_git_fixture
+  lease_fixture_worktree
+  push_fixture_branch
+  export STUB_MR_SHA
+  STUB_MR_SHA="$(git -C "$LEASED_PATH" rev-parse HEAD)"
+  delete_fixture_branch_on_origin
+  commit_file "$LEASED_PATH" after-merge
+  export TASK_GLAB="$GLAB_STUB_DIR/glab-merged"
+  assert_equal '1:unpushed' "$(unsafe_verdict "$LEASED_PATH" "$LEASED_START")" \
+    'local commits after the merged MR are unpushed'
+}
+
+test_unsafe_when_dirty() {
+  reset_git_fixture
+  lease_fixture_worktree
+  printf 'edit\n' >>"$LEASED_PATH/README"
+  assert_equal '1:dirty' "$(unsafe_verdict "$LEASED_PATH" "$LEASED_START")" 'modified file is dirty'
+}
+
+test_unsafe_when_untracked_file() {
+  reset_git_fixture
+  lease_fixture_worktree
+  printf 'new\n' >"$LEASED_PATH/notes.txt"
+  assert_equal '1:dirty' "$(unsafe_verdict "$LEASED_PATH" "$LEASED_START")" 'untracked file is dirty'
+}
+
+test_unsafe_when_local_commit_unpushed() {
+  reset_git_fixture
+  lease_fixture_worktree
+  commit_file "$LEASED_PATH" detached-work
+  assert_equal '1:unpushed' "$(unsafe_verdict "$LEASED_PATH" "$LEASED_START")" 'detached commit is unpushed'
+  git -C "$LEASED_PATH" switch -q -c local-only
+  commit_file "$LEASED_PATH" branch-work
+  assert_equal '1:unpushed' "$(unsafe_verdict "$LEASED_PATH" "$LEASED_START")" 'branch without upstream is unpushed'
+}
+
+test_safe_rule_errors_are_unsafe() {
+  reset_git_fixture
+  lease_fixture_worktree
+  local plain_dir="$TEST_ROOT/git/plain"
+  mkdir -p "$plain_dir" "$LEASED_PATH/sub"
+  assert_equal '1:unknown' "$(unsafe_verdict "$plain_dir" "$LEASED_START")" 'non-repo dir is unknown'
+  assert_equal '1:unknown' "$(unsafe_verdict "$LEASED_PATH/sub" "$LEASED_START")" 'subdir of a worktree is unknown'
+  assert_equal '1:unknown' "$(unsafe_verdict "$LEASED_PATH")" 'missing start commit argument is unknown'
+}
+
+test_done_handles_missing_worktree_dir() {
+  reset_git_fixture
+  lease_fixture_worktree
+  rm -rf "$LEASED_PATH"
+  assert_equal '1:missing' "$(unsafe_verdict "$LEASED_PATH" "$LEASED_START")" 'removed dir is missing'
+  assert_equal '0' "$(status_of worktree_remove "$FIXTURE_MAIN" "$LEASED_PATH")" 'remove succeeds via prune'
+  assert_equal '1' "$(registered_worktree_count)" 'stale registration pruned'
+}
+
+test_remove_clean_worktree() {
+  reset_git_fixture
+  lease_fixture_worktree
+  assert_equal '0' "$(status_of worktree_remove "$FIXTURE_MAIN" "$LEASED_PATH")" 'clean worktree removed'
+  assert_no_file "$LEASED_PATH" 'dir gone'
+  assert_equal '1' "$(registered_worktree_count)" 'registration gone'
+}
+
+test_remove_never_forces() {
+  reset_git_fixture
+  lease_fixture_worktree
+  printf 'precious\n' >"$LEASED_PATH/notes.txt"
+  assert_matches '^[1-9][0-9]*$' "$(status_of worktree_remove "$FIXTURE_MAIN" "$LEASED_PATH")" \
+    'dirty worktree not removed (git status propagated)'
+  assert_equal 'precious' "$(cat "$LEASED_PATH/notes.txt")" 'untracked work kept'
+  assert_equal '2' "$(registered_worktree_count)" 'registration kept'
+}
+
+setup_git_sandbox
+
 TEST_FUNCTIONS=(
   test_new_id_format
   test_repo_key_strips_trailing_slash
@@ -341,6 +638,25 @@ TEST_FUNCTIONS=(
   test_archive_moves_file
   test_find_by_session
   test_all_json_lists_active_only
+  test_default_branch_prefers_origin_head
+  test_lease_creates_detached_worktree_at_default
+  test_lease_without_origin_fails_cleanly
+  test_lease_fetch_failure_fails_cleanly
+  test_lease_refuses_existing_path
+  test_lease_failure_leaves_nothing_behind
+  test_lease_rejects_invalid_id
+  test_safe_when_untouched
+  test_safe_when_pushed
+  test_safe_when_upstream_gone_and_mr_merged
+  test_unsafe_when_upstream_gone_and_no_mr
+  test_unsafe_when_commits_follow_the_merged_mr
+  test_unsafe_when_dirty
+  test_unsafe_when_untracked_file
+  test_unsafe_when_local_commit_unpushed
+  test_safe_rule_errors_are_unsafe
+  test_done_handles_missing_worktree_dir
+  test_remove_clean_worktree
+  test_remove_never_forces
 )
 
 run_suite() {
