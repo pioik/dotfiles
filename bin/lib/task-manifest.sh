@@ -175,8 +175,18 @@ manifest_set() {
 
 manifest_create() {
   manifest_require_args 'manifest_create <id> <repo-dir>...' 2 "$#" "$UNBOUNDED_ARGS" || return 1
-  local id="$1" first_key main_dir key repos_json='{}'
+  local id="$1"
   shift
+  manifest_create_with_fields "$id" '{}' "$@"
+}
+
+# manifest_create_with_fields <id> <fields-json> <repo-dir>...: like
+# manifest_create, with <fields-json> merged over the defaults, so the
+# manifest is complete from its first (atomic) write.
+manifest_create_with_fields() {
+  manifest_require_args 'manifest_create_with_fields <id> <fields-json> <repo-dir>...' 3 "$#" "$UNBOUNDED_ARGS" || return 1
+  local id="$1" fields="$2" first_key main_dir key document repos_json='{}'
+  shift 2
   manifest_valid_id "$id" || return 1
   if manifest_exists "$id"; then
     printf 'manifest %s already exists\n' "$id" >&2
@@ -188,13 +198,15 @@ manifest_create() {
     repos_json="$("$JQ" -c --arg key "$key" --arg main "${main_dir%/}" \
       '.[$key] = {main: $main, worktree: null}' <<<"$repos_json")" || return 1
   done
-  mkdir -p "$(manifest_dir)" || return 1
-  "$JQ" -n --arg id "$id" --arg prio "$DEFAULT_PRIO" --arg primary "$first_key" \
-    --argjson repos "$repos_json" --argjson now "$(date +%s)" \
-    '{id: $id, prio: $prio, tags: [], tmux_session: $id, repos: $repos,
+  # Built before anything is written, so bad fields never leave a file behind.
+  document="$("$JQ" -n --arg id "$id" --arg prio "$DEFAULT_PRIO" --arg primary "$first_key" \
+    --argjson repos "$repos_json" --argjson now "$(date +%s)" --argjson fields "$fields" \
+    'if ($fields | type) != "object" then error("manifest fields must be an object") else . end
+    | {id: $id, prio: $prio, tags: [], tmux_session: $id, repos: $repos,
       primary: $primary, previous_session_ids: [], owns_tmux_session: true,
-      ephemeral: false, created_at: $now, parked: false}' |
-    atomic_write "$(manifest_path "$id")"
+      ephemeral: false, created_at: $now, parked: false} + $fields')" || return 1
+  mkdir -p "$(manifest_dir)" || return 1
+  printf '%s\n' "$document" | atomic_write "$(manifest_path "$id")"
 }
 
 manifest_add_repo() {

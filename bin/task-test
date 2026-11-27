@@ -126,6 +126,17 @@ test_create_refuses_existing_id() {
   assert_no_file "$CLAUDE_TASKS_DIR/t-aaaaaa.json" 'no active file created'
 }
 
+test_create_with_fields_merges_in_one_write() {
+  reset_state
+  manifest_create_with_fields t-aaaaaa '{"ephemeral": true, "session_id": "s1"}' /x/api-server
+  assert_equal 'true|s1|medium|api-server' \
+    "$(manifest_get t-aaaaaa '[(.ephemeral | tostring), .session_id, .prio, .primary] | join("|")')" \
+    'fields merged over the defaults'
+  assert_equal '1' "$(status_of manifest_create_with_fields t-bbbbbb '[1]' /x/a)" 'non-object fields refused'
+  assert_equal '1' "$(status_of manifest_create_with_fields t-bbbbbb '{bad' /x/a)" 'invalid json refused'
+  assert_no_file "$CLAUDE_TASKS_DIR/t-bbbbbb.json" 'nothing written for bad fields'
+}
+
 test_set_and_get_roundtrip() {
   reset_state
   manifest_create t-aaaaaa /x/api-server
@@ -1023,6 +1034,7 @@ TEST_FUNCTIONS=(
   test_repo_key_strips_trailing_slash
   test_create_writes_defaults
   test_create_refuses_existing_id
+  test_create_with_fields_merges_in_one_write
   test_set_and_get_roundtrip
   test_set_rejects_paths_that_could_replace_the_manifest
   test_update_requires_exactly_one_object
