@@ -50,33 +50,40 @@ is_claude_command() {
   return 1
 }
 
-# pane_is_the_tasks_claude <pane> <tmux-session>: state files survive tmux
-# restarts, which renumber panes, so a recorded pane id may now be someone
-# else's. Silent when the pane is in <tmux-session> and runs Claude; else
-# prints why not and returns 1.
-pane_is_the_tasks_claude() {
+PANE_IS_TASKS_CLAUDE=0
+PANE_IS_STALE=1
+PANE_IS_AMBIGUOUS=2
+
+# pane_verdict <pane> <tmux-session>: state files survive tmux restarts,
+# which renumber panes, so a recorded pane id may now be someone else's.
+# Returns PANE_IS_TASKS_CLAUDE (claude in <tmux-session>: kill it),
+# PANE_IS_STALE (not claude: nothing of ours to kill) or PANE_IS_AMBIGUOUS
+# (claude elsewhere, or tmux cannot say), printing why for the last two.
+pane_verdict() {
   local pane="$1" expected_session="$2" pane_session pane_command
   if ! pane_session="$("$TASK_TMUX" display-message -p -t "$pane" '#{session_name}' 2>/dev/null)" ||
     ! pane_command="$("$TASK_TMUX" display-message -p -t "$pane" '#{pane_current_command}' 2>/dev/null)"; then
-    printf 'tmux cannot describe it\n'
-    return 1
-  fi
-  if [ "$pane_session" != "$expected_session" ]; then
-    printf 'it is in session %s, not %s\n' "$pane_session" "$expected_session"
-    return 1
+    printf 'tmux lists pane %s but cannot describe it\n' "$pane"
+    return "$PANE_IS_AMBIGUOUS"
   fi
   if ! is_claude_command "$pane_command"; then
-    printf 'it runs %s, not %s\n' "$pane_command" "${CLAUDE_PANE_COMMANDS[*]}"
-    return 1
+    printf 'not killing pane %s: it runs %s, not %s\n' "$pane" "$pane_command" "${CLAUDE_PANE_COMMANDS[*]}"
+    return "$PANE_IS_STALE"
   fi
+  if [ "$pane_session" != "$expected_session" ]; then
+    printf 'pane %s runs claude but is in session %s, not %s\n' "$pane" "$pane_session" "$expected_session"
+    return "$PANE_IS_AMBIGUOUS"
+  fi
+  return "$PANE_IS_TASKS_CLAUDE"
 }
 
 # kill_target <id>: what killing the task means right now, as
 # "session<US><exact-name>" when it owns a live tmux session, else
-# "window<US><pane>" for its verified claude pane, else nothing. Resolved
-# while the manifest is still active, so the kill can come after the archive.
+# "window<US><pane>" for its verified claude pane, else nothing. Returns 1
+# when a live claude pane cannot be attributed: the caller must then touch
+# nothing, or a claude would keep running on removed worktrees.
 kill_target() {
-  local id="$1" session pane reason
+  local id="$1" session pane reason verdict=0
   session="$(manifest_get "$id" '.tmux_session // empty')" || return 1
   if [ "$(manifest_get "$id" '.owns_tmux_session')" = 'true' ]; then
     [ -n "$session" ] || return 0
@@ -86,11 +93,12 @@ kill_target() {
   fi
   pane="$(task_live_pane "$id")" || return 1
   [ -n "$pane" ] || return 0
-  if ! reason="$(pane_is_the_tasks_claude "$pane" "$session")"; then
-    printf 'task: not killing pane %s: %s\n' "$pane" "$reason" >&2
-    return 0
-  fi
-  printf 'window%s%s\n' "$FIELD_SEPARATOR" "$pane"
+  reason="$(pane_verdict "$pane" "$session")" || verdict=$?
+  case "$verdict" in
+    "$PANE_IS_TASKS_CLAUDE") printf 'window%s%s\n' "$FIELD_SEPARATOR" "$pane" ;;
+    "$PANE_IS_STALE") printf 'task: %s\n' "$reason" >&2 ;;
+    *) printf 'task: %s; refusing to touch task %s\n' "$reason" "$id" >&2; return 1 ;;
+  esac
 }
 
 # kill_resolved <kill-target>: kills what kill_target resolved (nothing for "").
@@ -243,17 +251,18 @@ release_worktrees() {
   return "$kept"
 }
 
-# The kill target is resolved first and the manifest archived before the
-# kill: run from inside the task's own session (or a picker popup on it), the
-# kill ends this very process, and killing an ephemeral task's claude fires
-# SessionEnd, which would archive it first.
+# The kill target is resolved and validated before anything is touched, and
+# the manifest archived before the kill: run from inside the task's own
+# session (or a picker popup on it), the kill ends this very process, and
+# killing an ephemeral task's claude fires SessionEnd, which would archive it
+# first.
 cmd_done() {
   require_arg_count 1 1 "$#"
   local id="$1" target
   manifest_valid_id "$id" || exit 1
   [ -f "$(manifest_path "$id")" ] || die "task $id not found"
-  release_worktrees "$id" || exit 1
   target="$(kill_target "$id")" || exit 1
+  release_worktrees "$id" || exit 1
   manifest_archive "$id" || exit 1
   kill_resolved "$target" || die "archived $id, but could not kill its tmux session or window"
   printf 'done %s\n' "$id"

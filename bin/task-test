@@ -1736,29 +1736,69 @@ test_done_adhoc_kills_window() {
   assert_file "$CLAUDE_TASKS_DIR/archive/$id.json" 'manifest archived'
 }
 
-# park_stale_pane <pane-session> <pane-command>: parks an ad hoc task in
-# session "work" whose state file names live pane %7; prints the output.
-park_stale_pane() {
-  local id
-  id="$(make_adhoc "$TEST_SESSION_ID" work)"
+# adhoc_with_pane: an ad hoc task in session "work" whose state file names
+# live pane %7; sets ADHOC_ID. Callers set STUB_PANE_SESSION/COMMAND.
+adhoc_with_pane() {
+  ADHOC_ID="$(make_adhoc "$TEST_SESSION_ID" work)"
   write_state_file "$TEST_SESSION_ID" '%7' working
-  STUB_SESSIONS='work' STUB_LIVE_PANES='%7' STUB_PANE_SESSION="$1" STUB_PANE_COMMAND="$2" \
-    "$TASK_BIN" park "$id" 2>&1
+  export STUB_SESSIONS='work' STUB_LIVE_PANES='%7'
 }
 
 test_kill_window_requires_claude_pane_of_the_task() {
   reset_cli_state
-  local output
-  output="$(park_stale_pane other claude)"
-  assert_equal '0' "$(grep -c '^kill-' "$TMUX_LOG" || true)" 'a pane of another session is not killed'
-  assert_matches 'not killing pane %7: .*session other, not work' "$output" 'says why (session)'
-  reset_cli_state
-  output="$(park_stale_pane work zsh)"
+  adhoc_with_pane
+  assert_matches '^0
+task: not killing pane %7: it runs zsh, not claude node$' \
+    "$(STUB_PANE_SESSION=work STUB_PANE_COMMAND=zsh run_task park "$ADHOC_ID")" 'a stale non-claude pane is skipped'
   assert_equal '0' "$(grep -c '^kill-' "$TMUX_LOG" || true)" 'a pane not running claude is not killed'
-  assert_matches 'not killing pane %7: .*runs zsh' "$output" 'says why (command)'
+  assert_equal 'true' "$(manifest_get "$ADHOC_ID" .parked)" 'park still recorded'
   reset_cli_state
-  park_stale_pane work node >/dev/null
+  adhoc_with_pane
+  STUB_PANE_SESSION=work STUB_PANE_COMMAND=node "$TASK_BIN" park "$ADHOC_ID"
   assert_equal 'kill-window | -t | %7' "$(grep '^kill-' "$TMUX_LOG")" 'claude running as node is killed'
+}
+
+test_park_refuses_claude_pane_in_another_session() {
+  reset_cli_state
+  adhoc_with_pane
+  local before result
+  before="$(cat "$CLAUDE_TASKS_DIR/$ADHOC_ID.json")"
+  result="$(STUB_PANE_SESSION=renamed STUB_PANE_COMMAND=claude run_task park "$ADHOC_ID")"
+  assert_equal '1' "$(head -n 1 <<<"$result")" 'park fails'
+  assert_matches 'pane %7 runs claude but is in session renamed, not work' "$result" 'says why'
+  assert_equal "$before" "$(cat "$CLAUDE_TASKS_DIR/$ADHOC_ID.json")" 'manifest unchanged'
+  assert_equal '0' "$(grep -c '^kill-' "$TMUX_LOG" || true)" 'nothing killed'
+  result="$(STUB_PANE_COMMAND=claude run_task park "$ADHOC_ID")"
+  assert_equal '1' "$(head -n 1 <<<"$result")" 'a live pane tmux cannot describe also fails park'
+  assert_equal "$before" "$(cat "$CLAUDE_TASKS_DIR/$ADHOC_ID.json")" 'manifest still unchanged'
+}
+
+test_done_refuses_claude_pane_in_another_session() {
+  reset_cli_state
+  adhoc_with_pane
+  local worktree result
+  worktree="$(lease_via_cli "$ADHOC_ID" api-server)"
+  result="$(STUB_PANE_SESSION=renamed STUB_PANE_COMMAND=claude run_task done "$ADHOC_ID")"
+  assert_equal '1' "$(head -n 1 <<<"$result")" 'done fails'
+  assert_matches 'pane %7 runs claude but is in session renamed, not work' "$result" 'says why'
+  assert_file "$worktree" 'worktree untouched'
+  assert_equal '2' "$(registered_worktree_count)" 'registration untouched'
+  assert_equal "$worktree" "$(manifest_get "$ADHOC_ID" '.repos["api-server"].worktree')" 'worktree still recorded'
+  assert_file "$CLAUDE_TASKS_DIR/$ADHOC_ID.json" 'manifest stays active'
+  assert_equal '0' "$(grep -c '^kill-' "$TMUX_LOG" || true)" 'nothing killed'
+}
+
+test_done_proceeds_past_stale_non_claude_pane() {
+  reset_cli_state
+  adhoc_with_pane
+  local worktree result
+  worktree="$(lease_via_cli "$ADHOC_ID" api-server)"
+  result="$(STUB_PANE_SESSION=work STUB_PANE_COMMAND=zsh run_task done "$ADHOC_ID")"
+  assert_equal '0' "$(head -n 1 <<<"$result")" 'done succeeds'
+  assert_matches "done $ADHOC_ID\$" "$result" 'says done'
+  assert_no_file "$worktree" 'worktree removed'
+  assert_file "$CLAUDE_TASKS_DIR/archive/$ADHOC_ID.json" 'manifest archived'
+  assert_equal '0' "$(grep -c '^kill-' "$TMUX_LOG" || true)" 'the stale pane is not killed'
 }
 
 test_done_glab_cannot_eat_the_remaining_repos() {
@@ -1942,6 +1982,9 @@ TEST_FUNCTIONS=(
   test_done_prunes_missing_worktree_dir
   test_done_adhoc_kills_window
   test_kill_window_requires_claude_pane_of_the_task
+  test_park_refuses_claude_pane_in_another_session
+  test_done_refuses_claude_pane_in_another_session
+  test_done_proceeds_past_stale_non_claude_pane
   test_done_glab_cannot_eat_the_remaining_repos
   test_done_keeps_dirty_worktree_without_start_commit
   test_sweep_only_scratch_and_inactive
