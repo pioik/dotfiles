@@ -1502,6 +1502,13 @@ test_open_unknown_repo_key_fails_and_reports() {
   assert_matches 'display-message \| task: .*no repo nope' "$(cat "$TMUX_LOG")" 'failure shown in tmux without a terminal'
 }
 
+test_open_failure_message_escapes_hash() {
+  open_task_fixture
+  "$TASK_BIN" open --shell "$OPEN_ID" 'c#1' >/dev/null 2>&1 || true
+  assert_matches 'display-message \| task: .*no repo c##1$' "$(cat "$TMUX_LOG")" \
+    'a # in the message reaches tmux as ##, not a format'
+}
+
 test_open_tmux_failure_exits_non_zero() {
   open_task_fixture
   printf '#!/usr/bin/env bash\nexit 1\n' >"$TASK_TMUX"
@@ -2007,6 +2014,7 @@ TEST_FUNCTIONS=(
   test_open_several_candidates_use_fzf_with_branch_column
   test_open_repo_key_limits_candidates
   test_open_unknown_repo_key_fails_and_reports
+  test_open_failure_message_escapes_hash
   test_open_tmux_failure_exits_non_zero
   test_park_kills_owned_session_only
   test_park_adhoc_kills_window

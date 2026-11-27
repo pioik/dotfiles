@@ -474,6 +474,14 @@ test_open_failure_is_shown_via_tmux_message() {
     'failure reason is shown with tmux display-message'
 }
 
+test_reported_failure_escapes_hash() {
+  reset_state
+  write_session s1 '{}'
+  STUB_PANE_PATH="$TEST_ROOT" "$PICKER" --open 'c#1' "$LIVE_PANE" 2>/dev/null || true
+  assert_contains 'display-message Unknown kind: c##1' "$(cat "$TMUX_LOG")" \
+    'a # in the reason reaches tmux as ##, not a format'
+}
+
 test_unknown_option_prints_usage_and_exits_2() {
   reset_state
   local status=0 errors
@@ -513,6 +521,7 @@ run_suite() {
   test_dotted_repo_name_selects_new_window_by_id
   test_new_window_failure_names_new_window
   test_open_failure_is_shown_via_tmux_message
+  test_reported_failure_escapes_hash
   test_unknown_option_prints_usage_and_exits_2
 }
 

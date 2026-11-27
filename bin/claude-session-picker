@@ -217,7 +217,7 @@ open_window() {
 run_reporting_failure() {
   local reason
   if ! reason="$("$@" 2>&1)"; then
-    "$TASK_TMUX" display-message "$reason"
+    display_literal_message "$reason"
     return 1
   fi
 }

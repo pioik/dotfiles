@@ -7,6 +7,12 @@
 TASK_TMUX="${TASK_TMUX:-tmux}"
 REVIEW_WINDOWS_SCRIPT="${REVIEW_WINDOWS_SCRIPT:-$HOME/.claude/skills/review-locally/scripts/open-review-windows.sh}"
 
+# Shows <message> in the tmux status line as literal text: display-message
+# expands formats, so every '#' is doubled.
+display_literal_message() {
+  "$TASK_TMUX" display-message "${1//#/##}"
+}
+
 # Window-name suffix per kind of window.
 window_suffix() {
   case "$1" in

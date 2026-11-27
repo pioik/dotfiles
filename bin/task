@@ -438,7 +438,7 @@ open_flow() {
 # also goes to the tmux status line, where the user can see it.
 report_open_failure() {
   printf 'task: %s\n' "$1" >&2
-  [ -t 2 ] || "$TASK_TMUX" display-message "task: $1" || true
+  [ -t 2 ] || display_literal_message "task: $1" || true
 }
 
 cmd_open() {
