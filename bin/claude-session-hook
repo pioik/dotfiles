@@ -11,6 +11,7 @@ JQ="${JQ:-/usr/bin/jq}"
 
 FALLBACK_TITLE_LENGTH=60
 TICKET_PROJECTS=(PLAT CN DATA EX AN PROD)
+FIELD_SEPARATOR=$'\x1f'
 
 # Matches a Jira key made of a known project, delimited by non-alphanumerics so
 # tokens like XPLAT-1, PLAT-1x, UTF-8 or SHA-256 are rejected. Group 2 is the key.
@@ -39,66 +40,57 @@ extract_ticket() {
   return 0
 }
 
-input="$(cat)"
-event="$(printf '%s' "$input" | "$JQ" -r '.hook_event_name // ""')"
-sid="$(printf '%s' "$input" | "$JQ" -r '.session_id // ""')"
-[ -n "$sid" ] || exit 0
+# Sets event, sid, cwd and session_title from the hook input in one jq call;
+# the unit separator keeps empty fields and newlines.
+read_input_fields() {
+  IFS="$FIELD_SEPARATOR" read -r -d '' event sid cwd session_title < <(
+    printf '%s' "$input" | "$JQ" -j '[(.hook_event_name // ""), (.session_id // ""),
+      (.cwd // ""), (.session_title // "")] | join("\u001f")'
+  ) || true
+}
 
-file="$STATE_DIR/$sid.json"
+# Sets state for the event; empty for events the picker does not track.
+set_state_for_event() {
+  case "$event" in
+    SessionStart)     state="idle" ;;
+    UserPromptSubmit) state="working" ;;
+    Notification)     state="needs-you" ;;
+    Stop)             state="your-turn" ;;
+    PreToolUse|PostToolUse) state="working" ;;
+    *) state="" ;;
+  esac
+}
 
-if [ "$event" = "SessionEnd" ]; then
-  rm -f "$file"
-  exit 0
-fi
-
-case "$event" in
-  SessionStart)     state="idle" ;;
-  UserPromptSubmit) state="working" ;;
-  Notification)     state="needs-you" ;;
-  Stop)             state="your-turn" ;;
-  PreToolUse|PostToolUse) state="working" ;;
-  *) exit 0 ;;
-esac
-
-mkdir -p "$STATE_DIR"
-# One jq call for both fields; the unit separator keeps empty fields and newlines.
-IFS=$'\x1f' read -r -d '' cwd session_title < <(
-  printf '%s' "$input" | "$JQ" -j '[(.cwd // ""), (.session_title // "")] | join("\u001f")'
-) || true
 # CLAUDE_PROJECT_DIR is the dir the session was started in and stays stable
 # even when Claude cd's into a subdirectory mid-session; cwd is the fallback.
-project=""
-if [ -n "${CLAUDE_PROJECT_DIR:-}" ]; then
-  project="$(basename "$CLAUDE_PROJECT_DIR")"
-elif [ -n "$cwd" ]; then
-  project="$(basename "$cwd")"
-fi
-now="$(date +%s)"
-pane="${TMUX_PANE:-}"
-name="${CLAUDE_SESSION_NAME:-}"
+project_name() {
+  if [ -n "${CLAUDE_PROJECT_DIR:-}" ]; then
+    basename "$CLAUDE_PROJECT_DIR"
+  elif [ -n "$cwd" ]; then
+    basename "$cwd"
+  fi
+}
 
-prompt=""
-if [ "$event" = "UserPromptSubmit" ]; then
-  prompt="$(printf '%s' "$input" | "$JQ" -r '.prompt // ""')"
-fi
-# Claude passes session_title only for a custom title (--name, /rename).
-title=""
-title_source=""
-if [ -n "$session_title" ]; then
-  title="$session_title"
-  title_source="claude"
-elif [ -n "$prompt" ]; then
-  title="$(collapse_whitespace "$prompt")"
-  title="$(collapse_whitespace "${title:0:$FALLBACK_TITLE_LENGTH}")"
-  if [ -n "$title" ]; then title_source="prompt"; fi
-fi
-ticket=""
-if [ -n "$prompt" ]; then ticket="$(extract_ticket "$prompt")"; fi
-message=""
-if [ "$event" = "Notification" ]; then
+# Sets title and title_source. Claude passes session_title only for a custom
+# title (--name, /rename); otherwise the prompt is the fallback.
+compute_title() {
+  title=""
+  title_source=""
+  if [ -n "$session_title" ]; then
+    title="$session_title"
+    title_source="claude"
+  elif [ -n "$prompt" ]; then
+    title="$(collapse_whitespace "$prompt")"
+    title="$(collapse_whitespace "${title:0:$FALLBACK_TITLE_LENGTH}")"
+    if [ -n "$title" ]; then title_source="prompt"; fi
+  fi
+}
+
+# Sets message, and keeps your-turn for the idle reminder: "Claude is waiting
+# for your input" is the 60s-idle reminder, not a real request — it must not
+# demote a finished turn (your-turn) to needs-you.
+read_notification() {
   message="$(printf '%s' "$input" | "$JQ" -r '.message // ""')"
-  # "Claude is waiting for your input" is the 60s-idle reminder, not a real
-  # request — it must not demote a finished turn (your-turn) to needs-you.
   case "$message" in
     *"waiting for your input"*)
       if [ -f "$file" ] && [ "$("$JQ" -r '.state // ""' "$file")" = "your-turn" ]; then
@@ -106,37 +98,68 @@ if [ "$event" = "Notification" ]; then
       fi
       ;;
   esac
-fi
+}
 
-base='{}'
-if [ -f "$file" ]; then base="$(cat "$file")"; fi
+write_state() {
+  local base='{}'
+  if [ -f "$file" ]; then base="$(cat "$file")"; fi
+  printf '%s' "$base" | "$JQ" \
+    --arg sid "$sid" \
+    --arg state "$state" \
+    --arg cwd "$cwd" \
+    --arg project "$project" \
+    --arg pane "${TMUX_PANE:-}" \
+    --arg name "${CLAUDE_SESSION_NAME:-}" \
+    --arg event "$event" \
+    --arg prompt "$prompt" \
+    --arg message "$message" \
+    --arg title "$title" \
+    --arg title_source "$title_source" \
+    --arg ticket "$ticket" \
+    --argjson now "$(date +%s)" \
+    '
+    .session_id = $sid
+    | .state = $state
+    | .updated_at = $now
+    | (if $name != "" then .name = $name else . end)
+    | (if $cwd != "" then .cwd = $cwd else . end)
+    | (if $project != "" then .project = $project else . end)
+    | (if $pane != "" then .pane = $pane else . end)
+    | (if $event == "UserPromptSubmit" then .prompt = $prompt else . end)
+    | (if $title_source == "claude"
+         or ($title_source == "prompt" and (.title_source // "") == "")
+       then .title = $title | .title_source = $title_source else . end)
+    | (if $ticket != "" and (.ticket // "") == "" then .ticket = $ticket else . end)
+    | (if $event == "Notification" then .message = $message else . end)
+    ' > "$file.tmp.$$" && mv "$file.tmp.$$" "$file"
+}
 
-printf '%s' "$base" | "$JQ" \
-  --arg sid "$sid" \
-  --arg state "$state" \
-  --arg cwd "$cwd" \
-  --arg project "$project" \
-  --arg pane "$pane" \
-  --arg name "$name" \
-  --arg event "$event" \
-  --arg prompt "$prompt" \
-  --arg message "$message" \
-  --arg title "$title" \
-  --arg title_source "$title_source" \
-  --arg ticket "$ticket" \
-  --argjson now "$now" \
-  '
-  .session_id = $sid
-  | .state = $state
-  | .updated_at = $now
-  | (if $name != "" then .name = $name else . end)
-  | (if $cwd != "" then .cwd = $cwd else . end)
-  | (if $project != "" then .project = $project else . end)
-  | (if $pane != "" then .pane = $pane else . end)
-  | (if $event == "UserPromptSubmit" then .prompt = $prompt else . end)
-  | (if $title_source == "claude"
-       or ($title_source == "prompt" and (.title_source // "") == "")
-     then .title = $title | .title_source = $title_source else . end)
-  | (if $ticket != "" and (.ticket // "") == "" then .ticket = $ticket else . end)
-  | (if $event == "Notification" then .message = $message else . end)
-  ' > "$file.tmp.$$" && mv "$file.tmp.$$" "$file"
+main() {
+  input="$(cat)"
+  read_input_fields
+  [ -n "$sid" ] || exit 0
+  file="$STATE_DIR/$sid.json"
+
+  if [ "$event" = "SessionEnd" ]; then
+    rm -f "$file"
+    exit 0
+  fi
+
+  set_state_for_event
+  [ -n "$state" ] || exit 0
+
+  mkdir -p "$STATE_DIR"
+  project="$(project_name)"
+  prompt=""
+  if [ "$event" = "UserPromptSubmit" ]; then
+    prompt="$(printf '%s' "$input" | "$JQ" -r '.prompt // ""')"
+  fi
+  compute_title
+  ticket=""
+  if [ -n "$prompt" ]; then ticket="$(extract_ticket "$prompt")"; fi
+  message=""
+  if [ "$event" = "Notification" ]; then read_notification; fi
+  write_state
+}
+
+main "$@"
