@@ -17,6 +17,8 @@ source "$SCRIPT_DIR/lib/task-manifest.sh"
 source "$SCRIPT_DIR/lib/task-worktree.sh"
 # shellcheck source=lib/task-screen.sh
 source "$SCRIPT_DIR/lib/task-screen.sh"
+# shellcheck source=lib/task-create.sh
+source "$SCRIPT_DIR/lib/task-create.sh"
 
 CONCURRENT_WRITERS=20
 STALE_LOCK_AGE_SECONDS=60
@@ -1232,6 +1234,81 @@ test_selected_refinement_keeps_columns_aligned() {
   assert_equal 'tags   [f] feature       [d] debug' "$(sed -n 5p <<<"$frame")" 'other rows widen to match'
 }
 
+# --- task create ---------------------------------------------------------------
+
+# Stub for create_meta_screen: answers $STUB_META_STATE, or esc when unset.
+# Records its header in $STUB_META_HEADER_FILE (a file: tests call it in subshells).
+create_meta_screen() {
+  printf '%s' "$1" >"$STUB_META_HEADER_FILE"
+  [ -n "${STUB_META_STATE+x}" ] || return 1
+  printf '%s\n' "$STUB_META_STATE"
+}
+
+test_create_parses_expect_output() {
+  STUB_META_HEADER_FILE="$TEST_ROOT/meta.header"
+  unset STUB_META_STATE
+  assert_equal 'new
+--prio
+low
+--tags
+scratch
+/r/api-server
+/r/frontend' "$(create_dispatch "$CREATE_QUICK_KEY" /r/api-server /r/frontend)" 'quick key makes a low scratch task'
+  STUB_META_STATE='high|debug,ops'
+  assert_equal 'new
+--prio
+high
+--tags
+debug,ops
+/r/api-server
+/r/frontend' "$(create_dispatch enter /r/api-server /r/frontend)" 'enter uses the meta screen result'
+  assert_equal 'new session · api-server, frontend' "$(cat "$STUB_META_HEADER_FILE")" 'meta header lists repo basenames'
+  STUB_META_STATE='medium|'
+  assert_equal 'new
+--prio
+medium
+/r/api-server' "$(create_dispatch enter /r/api-server)" 'empty tags omit --tags'
+  unset STUB_META_STATE
+  assert_equal '1' "$(status_of create_dispatch enter /r/api-server)" 'esc on the meta screen fails'
+  assert_equal '' "$(create_dispatch enter /r/api-server || true)" 'esc on the meta screen prints nothing'
+  assert_equal '' "$(create_dispatch '' /r/api-server || true)" 'empty expect key prints nothing'
+}
+
+write_fzf_stub() {
+  local stub="$TEST_ROOT/stubs/fzf"
+  mkdir -p "${stub%/*}"
+  cat >"$stub" <<'STUB'
+#!/usr/bin/env bash
+cat >/dev/null
+printf '%s\n' "$@" >"$FZF_ARGS_LOG"
+printf '%b' "$STUB_FZF_OUTPUT"
+exit "${STUB_FZF_STATUS:-0}"
+STUB
+  chmod +x "$stub"
+  export TASK_FZF="$stub" FZF_ARGS_LOG="$TEST_ROOT/fzf.args"
+}
+
+test_create_command_creates_scratch_task_via_quick_key() {
+  reset_cli_state
+  write_fzf_stub
+  STUB_FZF_OUTPUT="$CREATE_QUICK_KEY\n$FIXTURE_MAIN\n" "$TASK_BIN" create >/dev/null
+  local id
+  id="$(manifest_ids)"
+  assert_equal 'low' "$(manifest_get "$id" .prio)" 'quick key sets prio low'
+  assert_equal 'scratch' "$(manifest_get "$id" '.tags | join(",")')" 'quick key sets the scratch tag'
+  assert_matches '--multi' "$(cat "$FZF_ARGS_LOG")" 'fzf runs in multi mode'
+  assert_matches "--expect=$CREATE_QUICK_KEY,enter" "$(cat "$FZF_ARGS_LOG")" 'fzf expects the quick key and enter'
+}
+
+test_create_command_exits_cleanly_without_selection() {
+  reset_cli_state
+  write_fzf_stub
+  export STUB_FZF_OUTPUT=''
+  assert_equal '0' "$(STUB_FZF_STATUS=130 status_of "$TASK_BIN" create)" 'esc exits 0'
+  assert_equal '0' "$(STUB_FZF_STATUS=1 status_of "$TASK_BIN" create)" 'no match exits 0'
+  assert_equal '' "$(manifest_ids)" 'nothing created'
+}
+
 TEST_FUNCTIONS=(
   test_new_id_format
   test_repo_key_strips_trailing_slash
@@ -1315,6 +1392,9 @@ TEST_FUNCTIONS=(
   test_meta_drops_unknown_tags_from_the_manifest
   test_screen_header_strips_control_characters
   test_selected_refinement_keeps_columns_aligned
+  test_create_parses_expect_output
+  test_create_command_creates_scratch_task_via_quick_key
+  test_create_command_exits_cleanly_without_selection
 )
 
 run_suite() {

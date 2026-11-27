@@ -29,7 +29,8 @@ NO_TASK_MESSAGE='no task for this session'
 
 usage() {
   cat >&2 <<'EOF'
-usage: task new [--prio low|medium|high] [--tags a,b] <repo-dir>...
+usage: task create
+       task new [--prio low|medium|high] [--tags a,b] <repo-dir>...
        task add <repo-dir-or-key>
        task ls [--json]
        task rename <id> <title>
@@ -416,6 +417,7 @@ main() {
   local command="$1"
   shift
   case "$command" in
+    create) cmd_create "$@" ;;
     new) cmd_new "$@" ;;
     add) cmd_add "$@" ;;
     ls) cmd_ls "$@" ;;
