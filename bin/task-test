@@ -877,6 +877,25 @@ test_add_is_idempotent_for_leased_repo() {
   assert_equal '1' "$(CLAUDE_TASK_ID=t-aaaaaa status_of "$TASK_BIN" add no-such-key)" 'unknown key fails'
 }
 
+test_add_from_linked_worktree_uses_main_checkout_key() {
+  reset_cli_state
+  manifest_create t-aaaaaa "$FIXTURE_TOPLEVEL"
+  local leased adhoc
+  leased="$(CLAUDE_TASK_ID=t-aaaaaa "$TASK_BIN" add "$FIXTURE_MAIN")"
+  assert_equal "$leased" "$(CLAUDE_TASK_ID=t-aaaaaa "$TASK_BIN" add "$leased/")" \
+    'adding the linked worktree returns the same lease'
+  assert_equal 'api-server' "$(manifest_get t-aaaaaa '.repos | keys | join(",")')" 'no <repo>-t-xxxxxx key added'
+  "$TASK_BIN" new "$leased" >/dev/null
+  local new_id
+  new_id="$(manifest_ids | grep -v t-aaaaaa)"
+  assert_equal "api-server|$FIXTURE_TOPLEVEL" \
+    "$(manifest_get "$new_id" '[.primary, .repos["api-server"].main] | join("|")')" 'new resolves to the main checkout'
+  "$TASK_BIN" _adhoc "$OTHER_SESSION_ID" "$leased" work >/dev/null
+  adhoc="$("$TASK_BIN" _id-for-session "$OTHER_SESSION_ID")"
+  assert_equal "api-server|$FIXTURE_TOPLEVEL" \
+    "$(manifest_get "$adhoc" '[.primary, .repos["api-server"].main] | join("|")')" '_adhoc resolves to the main checkout'
+}
+
 test_ls_merges_live_state() {
   reset_cli_state
   make_second_repo
@@ -1054,6 +1073,7 @@ TEST_FUNCTIONS=(
   test_add_resolves_by_pane_not_tmux_session
   test_add_from_hand_started_claude_in_task_session
   test_add_is_idempotent_for_leased_repo
+  test_add_from_linked_worktree_uses_main_checkout_key
   test_ls_merges_live_state
   test_ls_marks_parked_and_paneless_dormant
   test_ls_includes_unregistered_live_sessions

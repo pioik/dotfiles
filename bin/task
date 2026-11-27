@@ -55,14 +55,29 @@ manifest_query() {
   "$JQ" -r "$@" "$filter" "$(manifest_path "$id")"
 }
 
-# repo_toplevel <dir>: the absolute git top level of an existing directory.
-repo_toplevel() {
+# main_checkout_of <dir>: the main checkout of the repo containing <dir>, so a
+# linked worktree resolves to its main checkout (the parent of the shared
+# .git dir). Falls back to the top level when the common dir is not a .git
+# directory (submodule, separate git dir). Silent; non-zero outside a repo.
+main_checkout_of() {
+  local dir="$1" toplevel common_dir
+  toplevel="$(git -C "$dir" rev-parse --show-toplevel 2>/dev/null)" || return 1
+  common_dir="$(git -C "$dir" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || return 1
+  if [ "${common_dir##*/}" = '.git' ]; then
+    printf '%s\n' "${common_dir%/.git}"
+  else
+    printf '%s\n' "$toplevel"
+  fi
+}
+
+# repo_main_checkout <dir>: main_checkout_of an existing directory, with errors.
+repo_main_checkout() {
   local dir="$1"
   if [ ! -d "$dir" ]; then
     printf 'task: not a directory: %s\n' "$dir" >&2
     return 1
   fi
-  if ! git -C "$dir" rev-parse --show-toplevel 2>/dev/null; then
+  if ! main_checkout_of "$dir"; then
     printf 'task: not a git repository: %s\n' "$dir" >&2
     return 1
   fi
@@ -133,7 +148,7 @@ resolve_new_mains() {
   local dir main keys=" "
   NEW_MAINS=()
   for dir in "$@"; do
-    main="$(repo_toplevel "$dir")" || exit 1
+    main="$(repo_main_checkout "$dir")" || exit 1
     case "$keys" in
       *" $(repo_key "$main") "*) die "two repos share the key $(repo_key "$main"): $dir" ;;
     esac
@@ -213,7 +228,7 @@ resolve_current_task() {
 # add_repo_dir <id> <dir>: registers the dir's repo with the task; prints its key.
 add_repo_dir() {
   local id="$1" main key registered
-  main="$(repo_toplevel "$2")" || return 1
+  main="$(repo_main_checkout "$2")" || return 1
   key="$(repo_key "$main")"
   registered="$(manifest_query "$id" '.repos[$key].main // empty' --arg key "$key")" || return 1
   if [ -n "$registered" ] && [ "$registered" != "$main" ]; then
@@ -285,7 +300,7 @@ cmd_adhoc() {
   [ -n "$session_id" ] || usage
   id="$(manifest_find_by_session "$session_id")"
   if [ -z "$id" ]; then
-    main="$(git -C "$cwd" rev-parse --show-toplevel 2>/dev/null)" || main="$cwd"
+    main="$(main_checkout_of "$cwd")" || main="$cwd"
     id="$(manifest_new_id)"
     manifest_create "$id" "$main" || exit 1
     manifest_update "$id" '.prio = $prio | .ephemeral = true | .owns_tmux_session = false
