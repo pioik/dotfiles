@@ -177,13 +177,14 @@ jump() {
   "$TASK_TMUX" select-pane   -t "$pane"
 }
 
-# enter: jump to a live pane, else resume the dormant task.
+# enter: jump to a live pane, else resume the dormant task, pausing on a
+# failure so its message stays readable.
 enter_row() {
   local id="$1" pane="$2"
   if [ -n "$pane" ]; then
     jump "$pane"
   elif [ -n "$id" ]; then
-    exec "$TASK_BIN" resume "$id"
+    "$TASK_BIN" resume "$id" || wait_for_key
   fi
 }
 
@@ -307,8 +308,18 @@ rename_task() {
   "$TASK_BIN" rename "$id" "$new_title" || wait_for_key
 }
 
-# `task meta` / `task park` for a task row.
-meta_task() { require_task_row "$1" || return 0; "$TASK_BIN" meta "$1" || true; }
+# ctrl-t: `task meta`, pausing when it failed with a message; esc on its screen
+# fails silently and returns at once. The screen itself draws to the tty.
+meta_task() {
+  local output
+  require_task_row "$1" || return 0
+  output="$("$TASK_BIN" meta "$1" 2>&1)" && return 0
+  [ -n "$output" ] || return 0
+  printf '%s\n' "$output"
+  wait_for_key
+}
+
+# alt-z: `task park` for a task row.
 park_task() { require_task_row "$1" || return 0; run_reporting_failure "$TASK_BIN" park "$1" || true; }
 
 usage() {

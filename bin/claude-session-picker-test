@@ -123,6 +123,8 @@ case "$1" in
   filter) printf '%s\n' "${STUB_FILTER:-|}" ;;
   done) [ -z "${STUB_DONE_OUTPUT:-}" ] || printf '%s\n' "$STUB_DONE_OUTPUT"; exit "${STUB_DONE_STATUS:-0}" ;;
   sweep) printf '%s\n' "${STUB_SWEEP_OUTPUT:-}" ;;
+  resume) exit "${STUB_RESUME_STATUS:-0}" ;;
+  meta) [ -z "${STUB_META_ERROR:-}" ] || printf '%s\n' "$STUB_META_ERROR" >&2; exit "${STUB_META_STATUS:-0}" ;;
 esac
 STUB
   cat > "$TASK_FZF" <<'STUB'
@@ -284,6 +286,21 @@ test_enter_jumps_live_and_resumes_dormant() {
   "$PICKER" --enter t2 "$LIVE_PANE"
   assert_contains "switch-client -t $STUB_SESSION" "$(cat "$TMUX_LOG")" 'live row jumps to its pane'
   assert_not_contains 'resume t2' "$(cat "$TASK_LOG")" 'live row is not resumed'
+}
+
+test_failed_resume_and_meta_pause() {
+  reset_state
+  local output
+  output="$(STUB_RESUME_STATUS=1 "$PICKER" --enter t-aaaaaa '' < /dev/null || true)"
+  assert_contains 'press any key' "$output" 'a failed resume waits for a key'
+  output="$("$PICKER" --enter t-aaaaaa '' < /dev/null)"
+  assert_not_contains 'press any key' "$output" 'a resume that worked returns at once'
+  output="$(STUB_META_STATUS=1 STUB_META_ERROR='task: manifest t-aaaaaa is locked' \
+    "$PICKER" --meta t-aaaaaa < /dev/null 2>&1 || true)"
+  assert_contains 'is locked' "$output" 'the meta failure is shown'
+  assert_contains 'press any key' "$output" 'a failed meta waits for a key'
+  output="$(STUB_META_STATUS=1 "$PICKER" --meta t-aaaaaa < /dev/null 2>&1 || true)"
+  assert_not_contains 'press any key' "$output" 'esc on the meta screen (no message) returns at once'
 }
 
 test_unregistered_row_kills_only_its_pane() {
@@ -479,6 +496,7 @@ run_suite() {
   test_header_shows_filter
   test_enter_jumps_live_and_resumes_dormant
   test_unregistered_row_kills_only_its_pane
+  test_failed_resume_and_meta_pause
   test_done_wrapper_pauses_only_on_kept
   test_sweep_wrapper_pauses_only_on_skipped
   test_task_keys_ignore_unregistered_rows
