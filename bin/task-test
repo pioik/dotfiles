@@ -1339,7 +1339,7 @@ write_fzf_stub() {
   mkdir -p "${stub%/*}"
   cat >"$stub" <<'STUB'
 #!/usr/bin/env bash
-cat >/dev/null
+[ -n "${STUB_FZF_SKIP_INPUT:-}" ] || cat >/dev/null
 printf '%s\n' "$@" >"$FZF_ARGS_LOG"
 printf '%b' "$STUB_FZF_OUTPUT"
 exit "${STUB_FZF_STATUS:-0}"
@@ -1496,6 +1496,23 @@ test_open_several_candidates_use_fzf_with_branch_column() {
   assert_matches "-n \\| frontend:sh \\| -c \\| $SECOND_REPO\$" "$(new_window_line)" 'chosen repo opens'
   assert_matches '--with-nth' "$(cat "$FZF_ARGS_LOG")" 'fzf shows all three columns'
   assert_equal '0' "$(STUB_FZF_STATUS=130 status_of "$TASK_BIN" open --shell "$OPEN_ID")" 'esc exits 0'
+}
+
+# fzf exits (the user picked) before the slow candidate lister writes, so the
+# lister dies of SIGPIPE (141); the pick must still open.
+test_open_ignores_the_candidate_listers_sigpipe() {
+  open_task_fixture
+  make_second_repo
+  manifest_add_repo "$OPEN_ID" "$SECOND_REPO"
+  write_fzf_stub
+  local slow_git_dir="$TEST_ROOT/stubs/slow-git" status=0
+  mkdir -p "$slow_git_dir"
+  printf '#!/usr/bin/env bash\nsleep 0.3\necho main\n' >"$slow_git_dir/git"
+  chmod +x "$slow_git_dir/git"
+  PATH="$slow_git_dir:$PATH" STUB_FZF_SKIP_INPUT=1 STUB_FZF_OUTPUT="frontend\t$SECOND_REPO\tmain\n" \
+    "$TASK_BIN" open --shell "$OPEN_ID" 2>/dev/null || status=$?
+  assert_equal '0' "$status" 'a lister killed by SIGPIPE does not fail the open'
+  assert_matches "-n \\| frontend:sh \\| -c \\| $SECOND_REPO\$" "$(new_window_line)" 'the picked repo opens'
 }
 
 test_open_repo_key_limits_candidates() {
@@ -2028,6 +2045,7 @@ TEST_FUNCTIONS=(
   test_open_existing_window_is_reused
   test_open_review_delegates_with_session_and_name
   test_open_several_candidates_use_fzf_with_branch_column
+  test_open_ignores_the_candidate_listers_sigpipe
   test_open_repo_key_limits_candidates
   test_open_unknown_repo_key_fails_and_reports
   test_open_failure_message_escapes_hash

@@ -398,17 +398,26 @@ branch_label() {
   printf '%s\n' "${label:-$UNKNOWN_BRANCH}"
 }
 
+# open_choice_lines <candidates>: "<key><TAB><path><TAB><branch>" per candidate.
+open_choice_lines() {
+  local key path
+  while IFS=$'\t' read -r key path; do
+    printf '%s\t%s\t%s\n' "$key" "$path" "$(branch_label "$path")"
+  done <<<"$1"
+}
+
 # open_choose <candidates>: prints the one "<key><TAB><path>" line to open.
 # Several candidates go through fzf; esc or no match prints nothing.
 open_choose() {
-  local candidates="$1" key path status=0 choice
+  local candidates="$1" status=0 choice
   if [ "$(grep -c . <<<"$candidates")" -eq 1 ]; then
     printf '%s\n' "$candidates"
     return 0
   fi
-  choice="$(while IFS=$'\t' read -r key path; do
-    printf '%s\t%s\t%s\n' "$key" "$path" "$(branch_label "$path")"
-  done <<<"$candidates" | "$TASK_FZF" --delimiter '\t' --with-nth 1,2,3 --prompt 'open> ')" || status=$?
+  # Process substitution, not a pipe: with pipefail a lister killed by SIGPIPE
+  # (the user picked before it finished) must not mask fzf's own status.
+  choice="$("$TASK_FZF" --delimiter '\t' --with-nth 1,2,3 --prompt 'open> ' \
+    < <(open_choice_lines "$candidates"))" || status=$?
   case "$status" in
     0) cut -f1,2 <<<"$choice" ;;
     "$FZF_NO_MATCH_STATUS" | "$FZF_INTERRUPTED_STATUS") return 0 ;;
