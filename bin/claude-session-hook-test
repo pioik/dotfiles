@@ -702,6 +702,15 @@ _adhoc | $SESSION_ID | $LAUNCH_DIR | $TMUX_SESSION_NAME
 _context | t-cccccc" "$(task_calls)" 'a failed _link falls back to a new ad hoc task'
 }
 
+test_claude_title_blocks_haiku() {
+  reset_state
+  create_task '{"title": "Renamed", "title_source": "claude"}'
+  CLAUDE_TASK_ID="$TASK_ID" submit_prompt 'please fix the login poll'
+  sleep "$SETTLE_SECONDS"
+  assert_equal 'Renamed|claude' "$(task_field '"\(.title)|\(.title_source)"')" 'a /rename title stays'
+  assert_equal 0 "$(claude_calls | wc -l | tr -d ' ')" 'a /rename title spawns no Haiku run'
+}
+
 run_suite() {
   test_session_title_is_recorded
   test_session_title_on_session_start
@@ -742,6 +751,7 @@ run_suite() {
   test_nested_claude_does_not_take_over_the_task
   test_startup_links_when_the_task_claude_is_gone
   test_failed_clear_hand_over_falls_back_to_adhoc
+  test_claude_title_blocks_haiku
 }
 
 setup_stubs

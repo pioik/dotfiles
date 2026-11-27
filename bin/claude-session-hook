@@ -365,7 +365,7 @@ write_title_to_task() {
 haiku_title_needed() {
   [ -z "$session_title" ] && [ -n "$prompt" ] || return 1
   case "$task_title_source" in
-    user|haiku) return 1 ;;
+    user|haiku|claude) return 1 ;;
     haiku-pending)
       [ $(($(epoch_now) - task_pending_since)) -gt "$HAIKU_PENDING_TIMEOUT_SECONDS" ] ;;
     *) return 0 ;;
