@@ -1,0 +1,339 @@
+#!/usr/bin/env bash
+# task: every Claude Code session is a task, a JSON manifest (title, prio,
+# tags, repos with worktrees) plus a tmux session. This is the only writer of
+# manifests. The Claude Code hook calls the _-prefixed subcommands; the picker
+# reads `task ls --json`.
+set -euo pipefail
+
+LIB_DIR="$(dirname "$(realpath "$0")")/lib"
+for library in "$LIB_DIR"/*.sh; do
+  # shellcheck source=/dev/null
+  source "$library"
+done
+
+JQ="${JQ:-/usr/bin/jq}"
+USAGE_STATUS=2
+TASK_PRIOS=(low medium high)
+TASK_TAG_NAMES=(feature debug review qrf ops renovate refinement setup devex scratch)
+ADHOC_PRIO='low'
+CLAUDE_WINDOW_NAME='claude'
+TASK_TMUX_OPTION='@claude_task'
+UUID_PATTERN='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+NO_TASK_MESSAGE='no task for this session'
+
+usage() {
+  cat >&2 <<'EOF'
+usage: task new [--prio low|medium|high] [--tags a,b] <repo-dir>...
+       task add <repo-dir-or-key>
+       task ls [--json]
+       task rename <id> <title>
+internal (for the Claude Code hook):
+       task _set <id> <jq-path> <json-value>
+       task _link <id> <session-id> <launch-dir>
+       task _adhoc <session-id> <cwd> <tmux-session>
+       task _end <session-id>
+       task _id-for-session <session-id>
+       task _context <id>
+EOF
+  exit "$USAGE_STATUS"
+}
+
+die() {
+  printf 'task: %s\n' "$*" >&2
+  exit 1
+}
+
+# require_arg_count <minimum> <maximum> <actual>: usage error outside the range.
+require_arg_count() {
+  [ "$3" -ge "$1" ] && [ "$3" -le "$2" ] || usage
+}
+
+# Runs a jq filter (with optional jq args) over a manifest, read-only.
+manifest_query() {
+  local id="$1" filter="$2"
+  shift 2
+  "$JQ" -r "$@" "$filter" "$(manifest_path "$id")"
+}
+
+# repo_toplevel <dir>: the absolute git top level of an existing directory.
+repo_toplevel() {
+  local dir="$1"
+  if [ ! -d "$dir" ]; then
+    printf 'task: not a directory: %s\n' "$dir" >&2
+    return 1
+  fi
+  if ! git -C "$dir" rev-parse --show-toplevel 2>/dev/null; then
+    printf 'task: not a git repository: %s\n' "$dir" >&2
+    return 1
+  fi
+}
+
+# --- validation ----------------------------------------------------------------
+
+require_prio() {
+  local prio
+  for prio in "${TASK_PRIOS[@]}"; do
+    [ "$1" = "$prio" ] && return 0
+  done
+  printf 'task: unknown prio: %s (expected %s)\n' "$1" "${TASK_PRIOS[*]}" >&2
+  usage
+}
+
+require_tag() {
+  local tag
+  for tag in "${TASK_TAG_NAMES[@]}"; do
+    [ "$1" = "$tag" ] && return 0
+  done
+  printf 'task: unknown tag: %s (expected one of %s)\n' "$1" "${TASK_TAG_NAMES[*]}" >&2
+  usage
+}
+
+# Prints a comma-separated tag list as a JSON array after validating each tag.
+tags_json() {
+  local tags=() tag
+  IFS=',' read -r -a tags <<<"$1"
+  for tag in ${tags[@]+"${tags[@]}"}; do
+    require_tag "$tag"
+  done
+  "$JQ" -cn '$ARGS.positional | unique' --args ${tags[@]+"${tags[@]}"}
+}
+
+# --- new -------------------------------------------------------------------------
+
+new_session_id() {
+  local session_id
+  session_id="$(uuidgen | tr '[:upper:]' '[:lower:]')"
+  [[ "$session_id" =~ $UUID_PATTERN ]] || die "uuidgen returned an invalid uuid: $session_id"
+  printf '%s\n' "$session_id"
+}
+
+# claude_command <id> <session-id> [<additional-dir>...]: the claude window's
+# shell command. Dropping back into a shell keeps the session alive.
+claude_command() {
+  local id="$1" session_id="$2" dir command
+  shift 2
+  command="env CLAUDE_TASK_ID=$id CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1 claude --session-id $session_id"
+  for dir in "$@"; do
+    command+=" --add-dir $(printf '%q' "$dir")"
+  done
+  printf '%s; exec $SHELL\n' "$command"
+}
+
+switch_to() {
+  if [ -z "${TMUX:-}" ]; then
+    "$TASK_TMUX" attach-session -t "$1"
+  else
+    "$TASK_TMUX" switch-client -t "$1"
+  fi
+}
+
+# Resolves repo dirs to their top levels (into NEW_MAINS), refusing two repos
+# that would share one key.
+resolve_new_mains() {
+  local dir main keys=" "
+  NEW_MAINS=()
+  for dir in "$@"; do
+    main="$(repo_toplevel "$dir")" || exit 1
+    case "$keys" in
+      *" $(repo_key "$main") "*) die "two repos share the key $(repo_key "$main"): $dir" ;;
+    esac
+    keys+="$(repo_key "$main") "
+    NEW_MAINS+=("$main")
+  done
+}
+
+# start_task_session <id> <session-id> <main>...: the tmux session <id>.
+start_task_session() {
+  local id="$1" session_id="$2" first_main="$3"
+  shift 3
+  "$TASK_TMUX" new-session -ds "$id" -c "$first_main" -n "$CLAUDE_WINDOW_NAME" \
+    "$(claude_command "$id" "$session_id" "$@")" || return 1
+  "$TASK_TMUX" set-option -t "$id" "$TASK_TMUX_OPTION" "$id"
+}
+
+cmd_new() {
+  local prio='' tags='[]' id session_id
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --prio) [ "$#" -ge 2 ] || usage; require_prio "$2"; prio="$2"; shift 2 ;;
+      --tags) [ "$#" -ge 2 ] || usage; tags="$(tags_json "$2")" || exit "$?"; shift 2 ;;
+      --) shift; break ;;
+      -*) usage ;;
+      *) break ;;
+    esac
+  done
+  [ "$#" -ge 1 ] || usage
+  resolve_new_mains "$@"
+  id="$(manifest_new_id)"
+  session_id="$(new_session_id)"
+  manifest_create "$id" "${NEW_MAINS[@]}" || exit 1
+  manifest_update "$id" '(if $prio != "" then .prio = $prio else . end) | .tags = $tags' \
+    --arg prio "$prio" --argjson tags "$tags" || exit 1
+  manifest_link_session "$id" "$session_id" "${NEW_MAINS[0]}" || exit 1
+  if ! start_task_session "$id" "$session_id" "${NEW_MAINS[@]}"; then
+    manifest_archive "$id" || true
+    die "could not start tmux session $id"
+  fi
+  printf '%s\n' "$id"
+  switch_to "$id"
+}
+
+# --- add -------------------------------------------------------------------------
+
+# The session id of the newest state file whose pane is <pane>.
+session_for_pane() {
+  cat_state_files | "$JQ" -rs --arg pane "$1" \
+    'map(select(.pane == $pane)) | max_by(.updated_at // 0) | .session_id // empty'
+}
+
+# Prints the current task's id: $CLAUDE_TASK_ID, else the manifest linked to
+# the Claude session in $TMUX_PANE. Never by tmux session name: several
+# tasks can share one tmux session.
+resolve_current_task() {
+  local session_id='' id=''
+  if [ -n "${CLAUDE_TASK_ID:-}" ]; then
+    manifest_valid_id "$CLAUDE_TASK_ID" || return 1
+    [ -f "$(manifest_path "$CLAUDE_TASK_ID")" ] || { printf 'task: task %s not found\n' "$CLAUDE_TASK_ID" >&2; return 1; }
+    printf '%s\n' "$CLAUDE_TASK_ID"
+    return 0
+  fi
+  if [ -n "${TMUX_PANE:-}" ]; then
+    session_id="$(session_for_pane "$TMUX_PANE")" || return 1
+  fi
+  if [ -n "$session_id" ]; then
+    id="$(manifest_find_by_session "$session_id")"
+  fi
+  if [ -z "$id" ]; then
+    printf 'task: %s\n' "$NO_TASK_MESSAGE" >&2
+    return 1
+  fi
+  printf '%s\n' "$id"
+}
+
+# add_repo_dir <id> <dir>: registers the dir's repo with the task; prints its key.
+add_repo_dir() {
+  local id="$1" main key registered
+  main="$(repo_toplevel "$2")" || return 1
+  key="$(repo_key "$main")"
+  registered="$(manifest_query "$id" '.repos[$key].main // empty' --arg key "$key")" || return 1
+  if [ -n "$registered" ] && [ "$registered" != "$main" ]; then
+    printf 'task: repo key %s already means %s\n' "$key" "$registered" >&2
+    return 1
+  fi
+  manifest_add_repo "$id" "$main" || return 1
+  printf '%s\n' "$key"
+}
+
+# ensure_worktree <id> <key>: prints the repo's worktree, leasing one if the
+# task has none (or its directory is gone).
+ensure_worktree() {
+  local id="$1" key="$2" main existing lease path start
+  main="$(manifest_query "$id" '.repos[$key].main // empty' --arg key "$key")" || return 1
+  [ -n "$main" ] || { printf 'task: %s has no repo %s\n' "$id" "$key" >&2; return 1; }
+  existing="$(manifest_query "$id" '.repos[$key].worktree // empty' --arg key "$key")" || return 1
+  if [ -n "$existing" ] && [ -d "$existing" ]; then
+    printf '%s\n' "$existing"
+    return 0
+  fi
+  # A recorded but vanished worktree: prune its registration before re-leasing.
+  [ -z "$existing" ] || worktree_remove "$main" "$existing" || return 1
+  lease="$(worktree_lease "$main" "$id")" || return 1
+  path="${lease%%$'\t'*}"
+  start="${lease#*$'\t'}"
+  if ! manifest_update "$id" '.repos[$key].worktree = $path | .repos[$key].start_commit = $start' \
+    --arg key "$key" --arg path "$path" --arg start "$start"; then
+    printf 'task: leased %s but could not record it in %s\n' "$path" "$id" >&2
+    return 1
+  fi
+  printf '%s\n' "$path"
+}
+
+cmd_add() {
+  require_arg_count 1 1 "$#"
+  local id key="$1"
+  id="$(resolve_current_task)" || exit 1
+  if [ -d "$1" ]; then
+    key="$(add_repo_dir "$id" "$1")" || exit 1
+  fi
+  ensure_worktree "$id" "$key" || exit 1
+}
+
+cmd_ls() {
+  require_arg_count 0 1 "$#"
+  case "${1:-}" in
+    --json) ls_json ;;
+    '') ls_table ;;
+    *) usage ;;
+  esac
+}
+
+# --- rename and internal subcommands ---------------------------------------------
+
+cmd_rename() {
+  require_arg_count 2 2 "$#"
+  [ -n "$2" ] || die 'title must not be empty'
+  manifest_update "$1" '.title = $title | .title_source = "user" | .ephemeral = false' \
+    --arg title "$2" || exit 1
+}
+
+# _adhoc <session-id> <cwd> <tmux-session>: an ephemeral manifest for a
+# Claude started outside `task new`. Prints the id (the existing one if the
+# session is already linked).
+cmd_adhoc() {
+  require_arg_count 3 3 "$#"
+  local session_id="$1" cwd="$2" tmux_session="$3" id main
+  [ -n "$session_id" ] || usage
+  id="$(manifest_find_by_session "$session_id")"
+  if [ -z "$id" ]; then
+    main="$(git -C "$cwd" rev-parse --show-toplevel 2>/dev/null)" || main="$cwd"
+    id="$(manifest_new_id)"
+    manifest_create "$id" "$main" || exit 1
+    manifest_update "$id" '.prio = $prio | .ephemeral = true | .owns_tmux_session = false
+      | .tmux_session = $tmux_session' --arg prio "$ADHOC_PRIO" --arg tmux_session "$tmux_session" || exit 1
+    manifest_link_session "$id" "$session_id" "$cwd" || exit 1
+  fi
+  printf '%s\n' "$id"
+}
+
+# _end <session-id>: archives the session's manifest if it is still ephemeral.
+cmd_end() {
+  require_arg_count 1 1 "$#"
+  local id
+  id="$(manifest_find_by_session "$1")"
+  [ -n "$id" ] || return 0
+  if [ "$(manifest_get "$id" '.ephemeral == true')" = 'true' ]; then
+    manifest_archive "$id" || exit 1
+  fi
+}
+
+cmd_context() {
+  require_arg_count 1 1 "$#"
+  manifest_valid_id "$1" || exit 1
+  manifest_query "$1" "$JQ_REPO_KEYS"'
+    . as $task
+    | [repo_keys[] as $key | $task.repos[$key]
+       | "\($key): main checkout \(.main), worktree \(.worktree // "none")"]
+    | "You are working on task \($task.id). Repos: \(join("; "))"' || exit 1
+  printf '%s\n' 'Do not edit files in a main checkout. Before the first edit in a repo, run `task add <repo>` and work in the printed path. Do not run `git worktree add` yourself.'
+}
+
+main() {
+  [ "$#" -ge 1 ] || usage
+  local command="$1"
+  shift
+  case "$command" in
+    new) cmd_new "$@" ;;
+    add) cmd_add "$@" ;;
+    ls) cmd_ls "$@" ;;
+    rename) cmd_rename "$@" ;;
+    _set) require_arg_count 3 3 "$#"; manifest_set "$@" || exit 1 ;;
+    _link) require_arg_count 3 3 "$#"; manifest_link_session "$@" || exit 1 ;;
+    _adhoc) cmd_adhoc "$@" ;;
+    _end) cmd_end "$@" ;;
+    _id-for-session) require_arg_count 1 1 "$#"; manifest_find_by_session "$1" ;;
+    _context) cmd_context "$@" ;;
+    *) usage ;;
+  esac
+}
+
+main "$@"

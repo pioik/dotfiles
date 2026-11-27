@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# task-test: exercises bin/lib/task-manifest.sh and bin/lib/task-worktree.sh
-# against a throwaway manifest directory and throwaway git repos, so the suite
-# never touches real task state or worktrees, needs no network and no tmux.
+# task-test: exercises bin/lib/task-manifest.sh, bin/lib/task-worktree.sh and
+# bin/task against a throwaway manifest directory, throwaway git repos and a
+# stub tmux, so the suite never touches real task state, worktrees or the tmux
+# server and needs no network.
 #
 # To add tests: write a test_* function, then append it to TEST_FUNCTIONS.
 set -euo pipefail
@@ -677,6 +678,325 @@ test_remove_refuses_untracked_hidden_by_config() {
   assert_equal '2' "$(registered_worktree_count)" 'registration kept'
 }
 
+# --- task CLI -----------------------------------------------------------------
+
+TASK_BIN="$SCRIPT_DIR/task"
+SECOND_REPO_KEY='frontend'
+TEST_SESSION_ID='11111111-2222-3333-4444-555555555555'
+OTHER_SESSION_ID='66666666-7777-8888-9999-000000000000'
+SNIPPET_MAX_LENGTH=60
+
+# A TASK_TMUX stub: logs each call's argv (one line, args joined by ' | ')
+# to $TMUX_LOG and answers list-panes with $STUB_LIVE_PANES.
+write_tmux_stub() {
+  local stub="$TEST_ROOT/stubs/tmux"
+  mkdir -p "${stub%/*}"
+  cat >"$stub" <<'STUB'
+#!/usr/bin/env bash
+joined="$1"
+shift
+for arg in "$@"; do joined="$joined | $arg"; done
+printf '%s\n' "$joined" >>"$TMUX_LOG"
+if [ "${joined%% *}" = 'list-panes' ]; then
+  for pane in ${STUB_LIVE_PANES:-}; do printf '%s\n' "$pane"; done
+fi
+exit 0
+STUB
+  chmod +x "$stub"
+  export TASK_TMUX="$stub"
+}
+
+# Fresh task, session and git state; inside tmux unless the test unsets TMUX.
+reset_cli_state() {
+  reset_state
+  reset_git_fixture
+  export CLAUDE_SESSIONS_DIR="$TEST_ROOT/sessions"
+  export TMUX_LOG="$TEST_ROOT/tmux.log"
+  export TMUX='/tmp/fake-tmux-socket,1,0'
+  rm -rf "$CLAUDE_SESSIONS_DIR" "$TMUX_LOG"
+  mkdir -p "$CLAUDE_SESSIONS_DIR"
+  : >"$TMUX_LOG"
+  unset CLAUDE_TASK_ID TMUX_PANE STUB_LIVE_PANES
+  write_tmux_stub
+  FIXTURE_TOPLEVEL="$(git -C "$FIXTURE_MAIN" rev-parse --show-toplevel)"
+}
+
+# A second, local-only repo next to the fixture; sets SECOND_REPO.
+make_second_repo() {
+  SECOND_REPO="$TEST_ROOT/git/$SECOND_REPO_KEY"
+  git init -q "$SECOND_REPO"
+  commit_file "$SECOND_REPO" README
+  SECOND_REPO="$(git -C "$SECOND_REPO" rev-parse --show-toplevel)"
+}
+
+# write_state_file <session-id> <pane> <state> [<extra-json-object>]
+write_state_file() {
+  local session_id="$1" pane="$2" state="$3" extra="${4:-{\}}"
+  "$JQ" -n --arg sid "$session_id" --arg pane "$pane" --arg state "$state" --argjson extra "$extra" \
+    '{session_id: $sid, pane: $pane, state: $state, cwd: "/x", project: "proj",
+      updated_at: 1700000000} + $extra' >"$CLAUDE_SESSIONS_DIR/$session_id.json"
+}
+
+# Creates an ad hoc manifest linked to <session-id> and prints its id.
+make_adhoc() {
+  local session_id="$1" tmux_session="${2:-work}"
+  "$TASK_BIN" _adhoc "$session_id" "$FIXTURE_MAIN" "$tmux_session"
+}
+
+# The `task ls --json` row for <id> (or for the unregistered <session title>).
+ls_row() {
+  "$TASK_BIN" ls --json | "$JQ" -c --arg id "$1" 'select(.id == $id)'
+}
+
+new_session_line() {
+  grep '^new-session ' "$TMUX_LOG" || true
+}
+
+test_new_creates_manifest_and_tmux_session() {
+  reset_cli_state
+  make_second_repo
+  local id session_id line
+  "$TASK_BIN" new "$FIXTURE_MAIN" "$SECOND_REPO/" >/dev/null
+  id="$(manifest_ids)"
+  assert_matches '^t-[0-9a-f]{6}$' "$id" 'one manifest created'
+  assert_equal "$FIXTURE_TOPLEVEL" "$(manifest_get "$id" '.repos["api-server"].main')" 'first repo recorded'
+  assert_equal "$SECOND_REPO" "$(manifest_get "$id" .repos.frontend.main)" 'second repo recorded without slash'
+  assert_equal 'api-server' "$(manifest_get "$id" .primary)" 'first repo is primary'
+  session_id="$(manifest_get "$id" .session_id)"
+  assert_matches '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' "$session_id" \
+    'lowercase uuid stored as session_id'
+  line="$(new_session_line)"
+  assert_matches "^new-session \| -ds \| $id \| -c \| $FIXTURE_TOPLEVEL \| -n \| claude \| " "$line" \
+    'new-session -ds <id> in the first main checkout'
+  assert_matches "env CLAUDE_TASK_ID=$id CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1 claude" "$line" \
+    'command sets CLAUDE_TASK_ID and loads secondary CLAUDE.md'
+  assert_matches "--session-id $session_id" "$line" 'command pre-sets the session id'
+  assert_matches "--add-dir $SECOND_REPO" "$line" 'command adds the second repo'
+  assert_equal '0' "$(grep -c -- "--add-dir $FIXTURE_TOPLEVEL" <<<"$line" || true)" 'primary repo not added as a dir'
+  assert_matches '; exec \$SHELL$' "$line" 'drops back into a shell'
+  assert_matches "^set-option \| -t \| $id \| @claude_task \| $id$" "$(grep '^set-option ' "$TMUX_LOG")" \
+    'session tagged with @claude_task'
+  assert_equal "switch-client | -t | $id" "$(tail -n 1 "$TMUX_LOG")" 'switches the client inside tmux'
+}
+
+test_new_applies_prio_and_tags() {
+  reset_cli_state
+  "$TASK_BIN" new --prio high --tags debug,ops "$FIXTURE_MAIN" >/dev/null
+  local id
+  id="$(manifest_ids)"
+  assert_equal 'high' "$(manifest_get "$id" .prio)" 'prio applied'
+  assert_equal '["debug","ops"]' "$(manifest_get "$id" '.tags | tojson')" 'tags applied'
+  assert_equal '2' "$(status_of "$TASK_BIN" new --prio urgent "$FIXTURE_MAIN")" 'unknown prio is a usage error'
+  assert_equal '2' "$(status_of "$TASK_BIN" new --tags debug,nope "$FIXTURE_MAIN")" 'unknown tag is a usage error'
+  assert_equal '2' "$(status_of "$TASK_BIN" new --bogus "$FIXTURE_MAIN")" 'unknown option is a usage error'
+  assert_equal '1' "$(status_of "$TASK_BIN" new "$TEST_ROOT/no-such-dir")" 'missing repo dir fails'
+  mkdir -p "$TEST_ROOT/plain-dir"
+  assert_equal '1' "$(status_of "$TASK_BIN" new "$TEST_ROOT/plain-dir")" 'non-repo dir fails'
+  assert_equal "$id" "$(manifest_ids)" 'failed calls create no manifest'
+}
+
+test_new_attaches_outside_tmux() {
+  reset_cli_state
+  unset TMUX
+  "$TASK_BIN" new "$FIXTURE_MAIN" >/dev/null
+  local id
+  id="$(manifest_ids)"
+  assert_equal "attach-session | -t | $id" "$(tail -n 1 "$TMUX_LOG")" 'attaches outside tmux'
+  assert_equal '0' "$(grep -c '^switch-client' "$TMUX_LOG" || true)" 'no switch-client outside tmux'
+}
+
+test_add_resolves_task_from_env() {
+  reset_cli_state
+  manifest_create t-aaaaaa "$FIXTURE_TOPLEVEL"
+  local output
+  output="$(CLAUDE_TASK_ID=t-aaaaaa "$TASK_BIN" add "$FIXTURE_MAIN")"
+  assert_equal "$CLAUDE_WORKTREES_ROOT/api-server-t-aaaaaa" "$output" 'prints the leased worktree path'
+  assert_equal "$output" "$(manifest_get t-aaaaaa '.repos["api-server"].worktree')" 'worktree recorded'
+  assert_equal "$(git -C "$output" rev-parse HEAD)" "$(manifest_get t-aaaaaa '.repos["api-server"].start_commit')" \
+    'start commit recorded'
+}
+
+test_add_resolves_task_from_pane() {
+  reset_cli_state
+  local id output
+  id="$(make_adhoc "$TEST_SESSION_ID")"
+  write_state_file "$TEST_SESSION_ID" '%7' working
+  output="$(TMUX_PANE='%7' "$TASK_BIN" add api-server)"
+  assert_equal "$CLAUDE_WORKTREES_ROOT/api-server-$id" "$output" 'pane resolves to its manifest; key accepted'
+}
+
+test_add_fails_without_task() {
+  reset_cli_state
+  local message status=0
+  message="$("$TASK_BIN" add "$FIXTURE_MAIN" 2>&1)" || status=$?
+  assert_equal '1' "$status" 'add without a task fails'
+  assert_matches 'no task for this session' "$message" 'message says why'
+  write_state_file "$TEST_SESSION_ID" '%7' working
+  assert_equal '1' "$(TMUX_PANE='%7' status_of "$TASK_BIN" add "$FIXTURE_MAIN")" 'unregistered pane fails'
+  assert_no_file "$CLAUDE_WORKTREES_ROOT" 'nothing leased'
+}
+
+test_add_resolves_by_pane_not_tmux_session() {
+  reset_cli_state
+  local first second
+  first="$(make_adhoc "$TEST_SESSION_ID" shared)"
+  second="$(make_adhoc "$OTHER_SESSION_ID" shared)"
+  write_state_file "$TEST_SESSION_ID" '%1' working
+  write_state_file "$OTHER_SESSION_ID" '%2' working
+  assert_equal "$CLAUDE_WORKTREES_ROOT/api-server-$first" "$(TMUX_PANE='%1' "$TASK_BIN" add api-server)" \
+    'first pane resolves to the first manifest'
+  assert_equal "$CLAUDE_WORKTREES_ROOT/api-server-$second" "$(TMUX_PANE='%2' "$TASK_BIN" add api-server)" \
+    'second pane resolves to the second manifest'
+}
+
+test_add_from_hand_started_claude_in_task_session() {
+  reset_cli_state
+  local adhoc
+  manifest_create t-aaaaaa "$FIXTURE_TOPLEVEL"
+  manifest_link_session t-aaaaaa "$OTHER_SESSION_ID" "$FIXTURE_TOPLEVEL"
+  write_state_file "$OTHER_SESSION_ID" '%1' working
+  adhoc="$(make_adhoc "$TEST_SESSION_ID" t-aaaaaa)"
+  write_state_file "$TEST_SESSION_ID" '%2' working
+  assert_equal "$CLAUDE_WORKTREES_ROOT/api-server-$adhoc" "$(TMUX_PANE='%2' "$TASK_BIN" add "$FIXTURE_MAIN")" \
+    'resolves to the ad hoc manifest, not the task owning the tmux session'
+  assert_equal 'null' "$(manifest_get t-aaaaaa '.repos["api-server"].worktree')" 'task left untouched'
+}
+
+test_add_is_idempotent_for_leased_repo() {
+  reset_cli_state
+  manifest_create t-aaaaaa "$FIXTURE_TOPLEVEL"
+  local first second start
+  first="$(CLAUDE_TASK_ID=t-aaaaaa "$TASK_BIN" add "$FIXTURE_MAIN")"
+  start="$(manifest_get t-aaaaaa '.repos["api-server"].start_commit')"
+  commit_file "$FIXTURE_MAIN" later
+  git -C "$FIXTURE_MAIN" push -q origin main
+  second="$(CLAUDE_TASK_ID=t-aaaaaa "$TASK_BIN" add api-server)"
+  assert_equal "$first" "$second" 'same path printed again'
+  assert_equal "$start" "$(manifest_get t-aaaaaa '.repos["api-server"].start_commit')" 'no new lease'
+  assert_equal '2' "$(registered_worktree_count)" 'one worktree registered'
+  assert_equal '1' "$(CLAUDE_TASK_ID=t-aaaaaa status_of "$TASK_BIN" add no-such-key)" 'unknown key fails'
+}
+
+test_ls_merges_live_state() {
+  reset_cli_state
+  make_second_repo
+  manifest_create t-aaaaaa "$FIXTURE_TOPLEVEL" "$SECOND_REPO"
+  manifest_set t-aaaaaa .title '"Fix login"'
+  manifest_set t-aaaaaa .ticket '"PLAT-1"'
+  manifest_link_session t-aaaaaa "$TEST_SESSION_ID" "$FIXTURE_TOPLEVEL"
+  write_state_file "$TEST_SESSION_ID" '%3' working \
+    '{"prompt": "please   fix\nthe login bug that keeps breaking every single morning at nine", "updated_at": 1700000099}'
+  local row
+  row="$(STUB_LIVE_PANES='%3' ls_row t-aaaaaa)"
+  assert_equal '["id","title","ticket","prio","tags","state","pane","repos","snippet","updated_at","dormant","ephemeral"]' \
+    "$("$JQ" -c keys_unsorted <<<"$row")" 'exactly the documented fields'
+  assert_equal 'Fix login|PLAT-1|medium|working|%3|1700000099|false|false' \
+    "$("$JQ" -r '[.title, .ticket, .prio, .state, .pane, .updated_at, .dormant, .ephemeral] | join("|")' <<<"$row")" \
+    'manifest and live state merged'
+  assert_equal '["api-server","frontend"]' "$("$JQ" -c .repos <<<"$row")" 'repo keys, primary first'
+  assert_equal 'please fix the login bug that keeps breaking every single mo' "$("$JQ" -r .snippet <<<"$row")" \
+    'snippet is one line, at most 60 chars'
+  assert_equal "$SNIPPET_MAX_LENGTH" "$("$JQ" -r '.snippet | length' <<<"$row")" 'snippet clipped to the limit'
+  assert_equal 'yes' "$(grep -q '^list-panes | -a' "$TMUX_LOG" && echo yes || echo no)" 'asked tmux for live panes'
+}
+
+test_ls_marks_parked_and_paneless_dormant() {
+  reset_cli_state
+  manifest_create t-aaaaaa "$FIXTURE_TOPLEVEL"
+  manifest_create t-bbbbbb "$FIXTURE_TOPLEVEL"
+  manifest_create t-cccccc "$FIXTURE_TOPLEVEL"
+  manifest_link_session t-aaaaaa "$TEST_SESSION_ID" /x
+  manifest_set t-aaaaaa .parked true
+  write_state_file "$TEST_SESSION_ID" '%1' your-turn
+  manifest_link_session t-bbbbbb "$OTHER_SESSION_ID" /x
+  write_state_file "$OTHER_SESSION_ID" '%9' working
+  local rows
+  rows="$(STUB_LIVE_PANES='%1' "$TASK_BIN" ls --json)"
+  assert_equal 'true|your-turn' "$("$JQ" -r 'select(.id == "t-aaaaaa") | "\(.dormant)|\(.state)"' <<<"$rows")" \
+    'parked task is dormant'
+  assert_equal 'true|dormant' "$("$JQ" -r 'select(.id == "t-bbbbbb") | "\(.dormant)|\(.state)"' <<<"$rows")" \
+    'task whose pane is gone is dormant'
+  assert_equal 'true|dormant' "$("$JQ" -r 'select(.id == "t-cccccc") | "\(.dormant)|\(.state)"' <<<"$rows")" \
+    'task without a session is dormant'
+}
+
+test_ls_includes_unregistered_live_sessions() {
+  reset_cli_state
+  write_state_file "$TEST_SESSION_ID" '%4' needs-you '{"title": "Loose claude", "message": "Allow Bash?"}'
+  write_state_file "$OTHER_SESSION_ID" '%5' working
+  local rows
+  rows="$(STUB_LIVE_PANES='%4' "$TASK_BIN" ls --json)"
+  assert_equal '1' "$(grep -c . <<<"$rows")" 'only the live unregistered session is listed'
+  assert_equal '|Loose claude|low|[]|needs-you|%4|Allow Bash?|false|false' \
+    "$("$JQ" -r '[.id, .title, .prio, (.tags | tojson), .state, .pane, .snippet, .dormant, .ephemeral] | join("|")' <<<"$rows")" \
+    'unregistered row shape'
+  write_state_file "$TEST_SESSION_ID" '%4' needs-you
+  assert_equal 'proj' "$(STUB_LIVE_PANES='%4' "$TASK_BIN" ls --json | "$JQ" -r .title)" 'title falls back to project'
+}
+
+test_ls_archives_orphaned_ephemeral() {
+  reset_cli_state
+  local live orphan stateless
+  live="$(make_adhoc "$TEST_SESSION_ID")"
+  orphan="$(make_adhoc "$OTHER_SESSION_ID")"
+  stateless="$(make_adhoc 'no-state-session')"
+  write_state_file "$TEST_SESSION_ID" '%1' working
+  write_state_file "$OTHER_SESSION_ID" '%2' working
+  local rows
+  rows="$(STUB_LIVE_PANES='%1' "$TASK_BIN" ls --json)"
+  assert_equal "$live" "$("$JQ" -r .id <<<"$rows")" 'only the live ephemeral is listed'
+  assert_equal 'true' "$("$JQ" -r .ephemeral <<<"$rows")" 'row marked ephemeral'
+  assert_file "$CLAUDE_TASKS_DIR/archive/$orphan.json" 'ephemeral with a dead pane archived'
+  assert_file "$CLAUDE_TASKS_DIR/archive/$stateless.json" 'ephemeral without a state file archived'
+  assert_file "$CLAUDE_TASKS_DIR/$live.json" 'live ephemeral kept'
+  assert_matches "^$live +L +working +" "$(STUB_LIVE_PANES='%1' "$TASK_BIN" ls)" 'plain ls prints a table row'
+}
+
+test_rename_sets_user_title_and_clears_ephemeral() {
+  reset_cli_state
+  local id
+  id="$(make_adhoc "$TEST_SESSION_ID")"
+  "$TASK_BIN" rename "$id" 'My task'
+  assert_equal 'My task|user|false' \
+    "$(manifest_get "$id" '[.title, .title_source, (.ephemeral | tostring)] | join("|")')" 'renamed and kept'
+  assert_equal '2' "$(status_of "$TASK_BIN" rename "$id")" 'missing title is a usage error'
+}
+
+test_adhoc_and_end_lifecycle() {
+  reset_cli_state
+  local id
+  id="$(make_adhoc "$TEST_SESSION_ID" work)"
+  assert_equal "low|true|false|work|$TEST_SESSION_ID|$FIXTURE_MAIN|api-server" \
+    "$(manifest_get "$id" '[.prio, (.ephemeral|tostring), (.owns_tmux_session|tostring), .tmux_session,
+      .session_id, .launch_dir, .primary] | join("|")')" 'ad hoc manifest fields'
+  assert_equal "$id" "$(make_adhoc "$TEST_SESSION_ID" work)" '_adhoc for a known session returns its id'
+  assert_equal "$id" "$("$TASK_BIN" _id-for-session "$TEST_SESSION_ID")" '_id-for-session finds it'
+  "$TASK_BIN" _end "$TEST_SESSION_ID"
+  assert_file "$CLAUDE_TASKS_DIR/archive/$id.json" '_end archives an ephemeral manifest'
+  assert_equal '' "$("$TASK_BIN" _id-for-session "$TEST_SESSION_ID")" 'archived session no longer resolves'
+  assert_equal '0' "$(status_of "$TASK_BIN" _end "$TEST_SESSION_ID")" '_end without a manifest exits 0'
+  id="$(make_adhoc "$OTHER_SESSION_ID" work)"
+  "$TASK_BIN" rename "$id" 'Keep me'
+  "$TASK_BIN" _end "$OTHER_SESSION_ID"
+  assert_file "$CLAUDE_TASKS_DIR/$id.json" '_end keeps a renamed manifest'
+  "$TASK_BIN" _set "$id" .ticket '"PLAT-9"'
+  assert_equal 'PLAT-9' "$(manifest_get "$id" .ticket)" '_set writes a value'
+  "$TASK_BIN" _link "$id" "$TEST_SESSION_ID" /elsewhere
+  assert_equal "$TEST_SESSION_ID" "$(manifest_get "$id" .session_id)" '_link relinks the session'
+  assert_equal '2' "$(status_of "$TASK_BIN" _bogus)" 'unknown subcommand is a usage error'
+}
+
+test_context_lists_repos_and_rule() {
+  reset_cli_state
+  make_second_repo
+  manifest_create t-aaaaaa "$FIXTURE_TOPLEVEL" "$SECOND_REPO"
+  manifest_set t-aaaaaa .repos.frontend.worktree '"/w/frontend-t-aaaaaa"'
+  local expected
+  expected="You are working on task t-aaaaaa. Repos: api-server: main checkout $FIXTURE_TOPLEVEL, worktree none; frontend: main checkout $SECOND_REPO, worktree /w/frontend-t-aaaaaa
+Do not edit files in a main checkout. Before the first edit in a repo, run \`task add <repo>\` and work in the printed path. Do not run \`git worktree add\` yourself."
+  assert_equal "$expected" "$("$TASK_BIN" _context t-aaaaaa)" 'context text'
+}
+
 setup_git_sandbox
 
 TEST_FUNCTIONS=(
@@ -725,6 +1045,22 @@ TEST_FUNCTIONS=(
   test_remove_clean_worktree
   test_remove_never_forces
   test_remove_refuses_untracked_hidden_by_config
+  test_new_creates_manifest_and_tmux_session
+  test_new_applies_prio_and_tags
+  test_new_attaches_outside_tmux
+  test_add_resolves_task_from_env
+  test_add_resolves_task_from_pane
+  test_add_fails_without_task
+  test_add_resolves_by_pane_not_tmux_session
+  test_add_from_hand_started_claude_in_task_session
+  test_add_is_idempotent_for_leased_repo
+  test_ls_merges_live_state
+  test_ls_marks_parked_and_paneless_dormant
+  test_ls_includes_unregistered_live_sessions
+  test_ls_archives_orphaned_ephemeral
+  test_rename_sets_user_title_and_clears_ephemeral
+  test_adhoc_and_end_lifecycle
+  test_context_lists_repos_and_rule
 )
 
 run_suite() {
