@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# sessionizer-dirs-test: exercises bin/sessionizer-dirs against a throwaway
+# config and directory tree, so the suite never reads the real
+# tmux-sessionizer config and needs no running tmux server.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+LISTER="$SCRIPT_DIR/sessionizer-dirs"
+
+TEST_ROOT="$(mktemp -d)"
+trap 'rm -rf "$TEST_ROOT"' EXIT
+
+export XDG_CONFIG_HOME="$TEST_ROOT/config"
+CONFIG_FILE="$XDG_CONFIG_HOME/tmux-sessionizer/tmux-sessionizer.conf"
+
+failures=0
+checks=0
+
+assert_true() {
+  local label="$1"
+  shift
+  checks=$((checks + 1))
+  if "$@"; then
+    printf '  ok   %s\n' "$label"
+  else
+    printf '  FAIL %s\n' "$label"
+    failures=$((failures + 1))
+  fi
+}
+
+# Succeeds when the listing contains the exact line.
+lists() {
+  grep -Fxq -- "$1" <<<"$LISTING"
+}
+
+lists_not() {
+  ! lists "$1"
+}
+
+lists_only_direct_children() {
+  lists "$TEST_ROOT/a/x" && lists_not "$TEST_ROOT/a/x/y"
+}
+
+lists_literal_without_children() {
+  lists "$TEST_ROOT/lit" && lists_not "$TEST_ROOT/lit/child"
+}
+
+lists_no_git_dir() {
+  ! grep -q '/\.git$' <<<"$LISTING"
+}
+
+build_fixture() {
+  mkdir -p "$TEST_ROOT/a/x/y" "$TEST_ROOT/a/x/.git" \
+    "$TEST_ROOT/b/x/y" "$TEST_ROOT/lit/child" "$XDG_CONFIG_HOME/tmux-sessionizer"
+  cat >"$CONFIG_FILE" <<EOF
+TS_SEARCH_PATHS=($TEST_ROOT/a)
+TS_EXTRA_SEARCH_PATHS=($TEST_ROOT/b:2)
+TS_LITERAL_PATHS=($TEST_ROOT/lit)
+EOF
+  LISTING="$("$LISTER")"
+}
+
+test_depth_one_lists_children() {
+  assert_true 'depth 1 lists children but not grandchildren' lists_only_direct_children
+}
+
+test_extra_path_depth_suffix() {
+  assert_true 'extra path honors :depth suffix' lists "$TEST_ROOT/b/x/y"
+}
+
+test_literal_paths_listed_verbatim() {
+  assert_true 'literal path is listed without its children' lists_literal_without_children
+}
+
+test_git_dirs_pruned() {
+  assert_true 'no .git directories listed' lists_no_git_dir
+}
+
+run_suite() {
+  build_fixture
+  test_depth_one_lists_children
+  test_extra_path_depth_suffix
+  test_literal_paths_listed_verbatim
+  test_git_dirs_pruned
+}
+
+run_suite
+printf '\n%d checks, %d failures\n' "$checks" "$failures"
+[ "$failures" -eq 0 ]

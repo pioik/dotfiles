@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# sessionizer-dirs: print the candidate directories from the tmux-sessionizer
+# config, one absolute path per line.
+#
+# Same semantics as tmux-sessionizer: TS_SEARCH_PATHS + TS_EXTRA_SEARCH_PATHS
+# (entries may carry a :depth suffix, default depth TS_MAX_DEPTH, else 1), plus
+# TS_LITERAL_PATHS, which are printed as-is without their subdirectories.
+set -euo pipefail
+
+CONFIG_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/tmux-sessionizer/tmux-sessionizer.conf"
+DEFAULT_MAX_DEPTH=1
+
+list_search_path() {
+  local entry="$1" path depth=""
+  if [[ "$entry" =~ ^([^:]+):([0-9]+)$ ]]; then
+    path="${BASH_REMATCH[1]}"
+    depth="${BASH_REMATCH[2]}"
+  else
+    path="$entry"
+  fi
+  [ -d "$path" ] || return 0
+  find -L "$path" -mindepth 1 -maxdepth "${depth:-${TS_MAX_DEPTH:-$DEFAULT_MAX_DEPTH}}" \
+    -path '*/.git' -prune -o -type d -print
+}
+
+main() {
+  local TS_SEARCH_PATHS=() TS_EXTRA_SEARCH_PATHS=() TS_LITERAL_PATHS=() TS_MAX_DEPTH=""
+  # shellcheck source=/dev/null
+  [ -f "$CONFIG_FILE" ] && source "$CONFIG_FILE"
+  [ "${#TS_SEARCH_PATHS[@]}" -gt 0 ] || TS_SEARCH_PATHS=("$HOME")
+  TS_SEARCH_PATHS+=(${TS_EXTRA_SEARCH_PATHS[@]+"${TS_EXTRA_SEARCH_PATHS[@]}"})
+
+  local entry dir
+  for entry in "${TS_SEARCH_PATHS[@]}"; do
+    list_search_path "$entry"
+  done
+  for dir in ${TS_LITERAL_PATHS[@]+"${TS_LITERAL_PATHS[@]}"}; do
+    [ -d "$dir" ] && echo "${dir%/}"
+  done
+  return 0
+}
+
+main
