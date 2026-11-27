@@ -61,7 +61,10 @@ case "$event" in
 esac
 
 mkdir -p "$STATE_DIR"
-cwd="$(printf '%s' "$input" | "$JQ" -r '.cwd // ""')"
+# One jq call for both fields; the unit separator keeps empty fields and newlines.
+IFS=$'\x1f' read -r -d '' cwd session_title < <(
+  printf '%s' "$input" | "$JQ" -j '[(.cwd // ""), (.session_title // "")] | join("\u001f")'
+) || true
 # CLAUDE_PROJECT_DIR is the dir the session was started in and stays stable
 # even when Claude cd's into a subdirectory mid-session; cwd is the fallback.
 project=""
@@ -81,16 +84,16 @@ fi
 # Claude passes session_title only for a custom title (--name, /rename).
 title=""
 title_source=""
-session_title="$(printf '%s' "$input" | "$JQ" -r '.session_title // ""')"
 if [ -n "$session_title" ]; then
   title="$session_title"
   title_source="claude"
 elif [ -n "$prompt" ]; then
   title="$(collapse_whitespace "$prompt")"
-  title="${title:0:$FALLBACK_TITLE_LENGTH}"
+  title="$(collapse_whitespace "${title:0:$FALLBACK_TITLE_LENGTH}")"
   if [ -n "$title" ]; then title_source="prompt"; fi
 fi
-ticket="$(extract_ticket "$prompt")"
+ticket=""
+if [ -n "$prompt" ]; then ticket="$(extract_ticket "$prompt")"; fi
 message=""
 if [ "$event" = "Notification" ]; then
   message="$(printf '%s' "$input" | "$JQ" -r '.message // ""')"

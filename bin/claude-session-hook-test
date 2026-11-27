@@ -98,6 +98,24 @@ test_fallback_title_is_single_line() {
     'fallback title collapses whitespace and trims'
 }
 
+test_fallback_title_has_no_trailing_space() {
+  reset_state
+  local head
+  head="$(printf 'a%.0s' $(seq 1 59))"
+  submit_prompt "$head tail"
+  assert_equal "$head" "$(state_field .title)" 'fallback title is re-trimmed after slicing'
+}
+
+test_tool_events_leave_title_and_ticket() {
+  reset_state
+  submit_prompt 'work on PLAT-7' 'Fix poll'
+  "$JQ" -n --arg sid "$SESSION_ID" \
+    '{hook_event_name: "PreToolUse", session_id: $sid, cwd: "/x"}' | "$HOOK"
+  assert_equal 'Fix poll' "$(state_field .title)" 'tool event keeps the title'
+  assert_equal 'PLAT-7' "$(state_field .ticket)" 'tool event keeps the ticket'
+  assert_equal '/x' "$(state_field .cwd)" 'tool event still records cwd'
+}
+
 test_fallback_never_overwrites_claude_title() {
   reset_state
   submit_prompt 'first' 'Fix poll'
@@ -156,6 +174,8 @@ run_suite() {
   test_session_start_without_title_records_none
   test_prompt_fallback_title
   test_fallback_title_is_single_line
+  test_fallback_title_has_no_trailing_space
+  test_tool_events_leave_title_and_ticket
   test_fallback_never_overwrites_claude_title
   test_claude_title_overwrites_fallback_and_older_claude_title
   test_prompt_fallback_keeps_first_prompt_title
