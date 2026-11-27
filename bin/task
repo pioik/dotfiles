@@ -37,6 +37,10 @@ usage: task create
        task meta <id>
        task filter [--get]
        task open --shell|--nvim|--review <id> [repo-key]
+       task park <id>
+       task resume <id>
+       task done <id>
+       task sweep
 internal (for the Claude Code hook):
        task _set <id> <jq-path> <json-value>
        task _link <id> <session-id> <launch-dir>
@@ -515,6 +519,10 @@ main() {
     meta) cmd_meta "$@" ;;
     filter) cmd_filter "$@" ;;
     open) cmd_open "$@" ;;
+    park) cmd_park "$@" ;;
+    resume) cmd_resume "$@" ;;
+    done) cmd_done "$@" ;;
+    sweep) cmd_sweep "$@" ;;
     _set) require_arg_count 3 3 "$#"; manifest_set "$@" || exit 1 ;;
     _link) require_arg_count 3 3 "$#"; manifest_link_session "$@" || exit 1 ;;
     _adhoc) cmd_adhoc "$@" ;;

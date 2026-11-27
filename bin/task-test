@@ -702,7 +702,8 @@ OTHER_SESSION_ID='66666666-7777-8888-9999-000000000000'
 SNIPPET_MAX_LENGTH=60
 
 # A TASK_TMUX stub: logs each call's argv (one line, args joined by ' | ')
-# to $TMUX_LOG and answers list-panes with $STUB_LIVE_PANES.
+# to $TMUX_LOG, answers list-panes with $STUB_LIVE_PANES and has-session
+# -t =<name> with success only for names listed in $STUB_SESSIONS.
 write_tmux_stub() {
   local stub="$TEST_ROOT/stubs/tmux"
   mkdir -p "${stub%/*}"
@@ -714,6 +715,10 @@ for arg in "$@"; do joined="$joined | $arg"; done
 printf '%s\n' "$joined" >>"$TMUX_LOG"
 if [ "${joined%% *}" = 'list-panes' ]; then
   for pane in ${STUB_LIVE_PANES:-}; do printf '%s\n' "$pane"; done
+fi
+if [ "${joined%% *}" = 'has-session' ]; then
+  for session in ${STUB_SESSIONS:-}; do [ "=$session" = "${@: -1}" ] && exit 0; done
+  exit 1
 fi
 exit 0
 STUB
@@ -731,7 +736,7 @@ reset_cli_state() {
   rm -rf "$CLAUDE_SESSIONS_DIR" "$TMUX_LOG"
   mkdir -p "$CLAUDE_SESSIONS_DIR"
   : >"$TMUX_LOG"
-  unset CLAUDE_TASK_ID TMUX_PANE STUB_LIVE_PANES
+  unset CLAUDE_TASK_ID TMUX_PANE STUB_LIVE_PANES STUB_SESSIONS
   write_tmux_stub
   FIXTURE_TOPLEVEL="$(git -C "$FIXTURE_MAIN" rev-parse --show-toplevel)"
 }
@@ -1464,6 +1469,281 @@ test_open_tmux_failure_exits_non_zero() {
   assert_equal '1' "$(status_of "$TASK_BIN" open --shell "$OPEN_ID")" 'tmux failure exits 1'
 }
 
+# --- park, resume, done, sweep -------------------------------------------------
+
+LIFECYCLE_ID='t-aaaaaa'
+CLAUDE_ENV="env CLAUDE_TASK_ID=$LIFECYCLE_ID CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1 claude"
+
+# An owned task on the fixture repo, linked to TEST_SESSION_ID and launched
+# in the fixture's main checkout.
+lifecycle_task_fixture() {
+  reset_cli_state
+  manifest_create "$LIFECYCLE_ID" "$FIXTURE_TOPLEVEL"
+  manifest_link_session "$LIFECYCLE_ID" "$TEST_SESSION_ID" "$FIXTURE_TOPLEVEL"
+}
+
+# The command string of the logged new-session call (its last argument).
+resume_command_logged() {
+  local line
+  line="$(new_session_line)"
+  printf '%s\n' "${line##* | }"
+}
+
+# Leases <key>'s worktree for <id> through `task add`; prints its path.
+lease_via_cli() {
+  CLAUDE_TASK_ID="$1" "$TASK_BIN" add "$2"
+}
+
+# A second clone of the fixture origin registered with <id> as repo
+# "frontend"; sets SECOND_REPO.
+add_second_clone() {
+  SECOND_REPO="$TEST_ROOT/git/$SECOND_REPO_KEY"
+  git clone -q "$FIXTURE_ORIGIN" "$SECOND_REPO" 2>/dev/null
+  SECOND_REPO="$(git -C "$SECOND_REPO" rev-parse --show-toplevel)"
+  manifest_add_repo "$1" "$SECOND_REPO"
+}
+
+# Runs `task <args>`; prints its status, then its combined output.
+run_task() {
+  local output status=0
+  output="$("$TASK_BIN" "$@" 2>&1)" || status=$?
+  printf '%s\n%s\n' "$status" "$output"
+}
+
+test_park_kills_owned_session_only() {
+  lifecycle_task_fixture
+  write_state_file "$TEST_SESSION_ID" '%3' working
+  STUB_SESSIONS="$LIFECYCLE_ID" STUB_LIVE_PANES='%3' "$TASK_BIN" park "$LIFECYCLE_ID"
+  assert_equal "kill-session | -t | =$LIFECYCLE_ID" "$(grep '^kill-session ' "$TMUX_LOG")" \
+    'kills exactly the owned tmux session'
+  assert_equal '0' "$(grep -c '^kill-window ' "$TMUX_LOG" || true)" 'no window killed'
+  assert_equal 'true' "$(manifest_get "$LIFECYCLE_ID" .parked)" 'parked set'
+  : >"$TMUX_LOG"
+  manifest_set "$LIFECYCLE_ID" .parked false
+  assert_equal '0' "$(status_of "$TASK_BIN" park "$LIFECYCLE_ID")" 'parking without a tmux session succeeds'
+  assert_equal '0' "$(grep -c '^kill-session ' "$TMUX_LOG" || true)" 'nothing to kill when the session is gone'
+  assert_equal 'true' "$(manifest_get "$LIFECYCLE_ID" .parked)" 'parked set without a session'
+  assert_equal '1' "$(status_of "$TASK_BIN" park t-ffffff)" 'unknown task fails'
+  assert_equal '2' "$(status_of "$TASK_BIN" park)" 'missing id is a usage error'
+}
+
+test_park_adhoc_kills_window() {
+  reset_cli_state
+  local id
+  id="$(make_adhoc "$TEST_SESSION_ID" work)"
+  "$TASK_BIN" rename "$id" 'Keep me'
+  write_state_file "$TEST_SESSION_ID" '%7' working
+  STUB_SESSIONS='work' STUB_LIVE_PANES='%7' "$TASK_BIN" park "$id"
+  assert_equal 'kill-window | -t | %7' "$(grep '^kill-window ' "$TMUX_LOG")" 'kills only the claude pane window'
+  assert_equal '0' "$(grep -c '^kill-session ' "$TMUX_LOG" || true)" "the user's own session survives"
+  assert_equal 'true' "$(manifest_get "$id" .parked)" 'parked set'
+  : >"$TMUX_LOG"
+  STUB_SESSIONS='work' STUB_LIVE_PANES='%8' "$TASK_BIN" park "$id"
+  assert_equal '0' "$(grep -c '^kill-' "$TMUX_LOG" || true)" 'a dead pane kills nothing'
+}
+
+test_resume_rebuilds_add_dirs() {
+  lifecycle_task_fixture
+  local primary_worktree other_worktree spaced_main="$TEST_ROOT/git/my repo" command
+  primary_worktree="$(lease_via_cli "$LIFECYCLE_ID" api-server)"
+  other_worktree="$TEST_ROOT/worktrees/frontend-$LIFECYCLE_ID"
+  mkdir -p "$other_worktree" "$spaced_main"
+  manifest_add_repo "$LIFECYCLE_ID" "$TEST_ROOT/git/frontend"
+  manifest_set "$LIFECYCLE_ID" '.repos.frontend.worktree' "\"$other_worktree\""
+  manifest_add_repo "$LIFECYCLE_ID" "$spaced_main"
+  manifest_set "$LIFECYCLE_ID" '.repos["my repo"].worktree' "\"$TEST_ROOT/gone\""
+  manifest_set "$LIFECYCLE_ID" .parked true
+  "$TASK_BIN" resume "$LIFECYCLE_ID"
+  assert_matches "^new-session \| -ds \| $LIFECYCLE_ID \| -c \| $FIXTURE_TOPLEVEL \| -n \| claude \| " \
+    "$(new_session_line)" 'new-session -ds <tmux_session> in launch_dir'
+  command="$(resume_command_logged)"
+  assert_equal "--add-dir $primary_worktree --add-dir $other_worktree --add-dir $(printf '%q' "$spaced_main")" \
+    "$(grep -o -- '--add-dir .*' <<<"${command%% || *}")" \
+    "primary's worktree, other worktree, main checkout when the worktree is gone (quoted)"
+  assert_equal '0' "$(grep -c -- "--add-dir $FIXTURE_TOPLEVEL" <<<"$command" || true)" 'launch dir not added'
+  assert_matches "^set-option \| -t \| $LIFECYCLE_ID \| @claude_task \| $LIFECYCLE_ID$" \
+    "$(grep '^set-option ' "$TMUX_LOG")" 'session tagged with @claude_task'
+  assert_equal "switch-client | -t | $LIFECYCLE_ID" "$(tail -n 1 "$TMUX_LOG")" 'switches inside tmux'
+  assert_equal 'false' "$(manifest_get "$LIFECYCLE_ID" .parked)" 'parked cleared'
+}
+
+# A claude stub that logs its argv and, like a never-prompted session,
+# fails for --resume.
+write_claude_stub() {
+  CLAUDE_STUB_DIR="$TEST_ROOT/stubs/claude-bin"
+  export CLAUDE_LOG="$TEST_ROOT/claude.log"
+  mkdir -p "$CLAUDE_STUB_DIR"
+  printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$CLAUDE_TASK_ID $*" >>"$CLAUDE_LOG"\n[ "$1" != --resume ]\n' \
+    >"$CLAUDE_STUB_DIR/claude"
+  chmod +x "$CLAUDE_STUB_DIR/claude"
+  : >"$CLAUDE_LOG"
+}
+
+test_resume_falls_back_to_fresh_claude() {
+  lifecycle_task_fixture
+  make_second_repo
+  manifest_add_repo "$LIFECYCLE_ID" "$SECOND_REPO"
+  "$TASK_BIN" resume "$LIFECYCLE_ID"
+  local command
+  command="$(resume_command_logged)"
+  assert_equal "$CLAUDE_ENV --resume $TEST_SESSION_ID --add-dir $SECOND_REPO || $CLAUDE_ENV --add-dir $SECOND_REPO; exec \$SHELL" \
+    "$command" 'resume, else a fresh claude, then a shell'
+  write_claude_stub
+  PATH="$CLAUDE_STUB_DIR:$PATH" SHELL=true bash -c "$command"
+  assert_equal "$LIFECYCLE_ID --resume $TEST_SESSION_ID --add-dir $SECOND_REPO
+$LIFECYCLE_ID --add-dir $SECOND_REPO" "$(cat "$CLAUDE_LOG")" 'a failed resume runs the fresh claude'
+  : >"$TMUX_LOG"
+  manifest_update "$LIFECYCLE_ID" 'del(.session_id)'
+  "$TASK_BIN" resume "$LIFECYCLE_ID"
+  assert_equal "$CLAUDE_ENV --add-dir $SECOND_REPO; exec \$SHELL" "$(resume_command_logged)" \
+    'no session id: only the fresh claude'
+}
+
+test_resume_adhoc_gets_own_session() {
+  reset_cli_state
+  unset TMUX
+  local id
+  id="$(make_adhoc "$TEST_SESSION_ID" work)"
+  "$TASK_BIN" rename "$id" 'Keep me'
+  STUB_SESSIONS='work' "$TASK_BIN" resume "$id"
+  assert_matches "^new-session \| -ds \| $id \| -c \| $FIXTURE_MAIN \| -n \| claude \| " "$(new_session_line)" \
+    'a new session named after the task'
+  assert_equal "set-option | -t | $id | @claude_task | $id" "$(grep '^set-option ' "$TMUX_LOG")" 'new session tagged'
+  assert_equal "$id|true" "$(manifest_get "$id" '"\(.tmux_session)|\(.owns_tmux_session)"')" \
+    'the task now owns its session'
+  assert_equal "attach-session | -t | $id" "$(tail -n 1 "$TMUX_LOG")" 'attaches outside tmux'
+  assert_equal '0' "$(grep -c 'work' "$TMUX_LOG" || true)" "the user's session is left alone"
+}
+
+test_resume_existing_session_just_switches() {
+  lifecycle_task_fixture
+  manifest_set "$LIFECYCLE_ID" .parked true
+  local status=0
+  STUB_SESSIONS="$LIFECYCLE_ID" "$TASK_BIN" resume "$LIFECYCLE_ID" 2>/dev/null || status=$?
+  assert_equal '0' "$status" 'exits 0'
+  assert_equal '' "$(new_session_line)" 'no second session created'
+  assert_equal "switch-client | -t | $LIFECYCLE_ID" "$(tail -n 1 "$TMUX_LOG")" 'switches to the existing session'
+}
+
+test_done_removes_safe_keeps_unsafe() {
+  lifecycle_task_fixture
+  local safe unsafe result
+  add_second_clone "$LIFECYCLE_ID"
+  safe="$(lease_via_cli "$LIFECYCLE_ID" api-server)"
+  unsafe="$(lease_via_cli "$LIFECYCLE_ID" frontend)"
+  printf 'precious\n' >"$unsafe/notes.txt"
+  result="$(STUB_SESSIONS="$LIFECYCLE_ID" run_task done "$LIFECYCLE_ID")"
+  assert_equal '1' "$(head -n 1 <<<"$result")" 'exits 1 when anything was kept'
+  assert_equal "kept frontend $unsafe: dirty" "$(tail -n +2 <<<"$result")" 'reports the kept worktree'
+  assert_no_file "$safe" 'safe worktree removed'
+  assert_equal 'null|false' \
+    "$(manifest_get "$LIFECYCLE_ID" '"\(.repos["api-server"].worktree)|\(.repos["api-server"] | has("start_commit"))"')" \
+    'safe worktree recorded as null, start commit dropped'
+  assert_equal "$unsafe" "$(manifest_get "$LIFECYCLE_ID" .repos.frontend.worktree)" 'manifest lists the kept one'
+  assert_equal 'precious' "$(cat "$unsafe/notes.txt")" 'unsafe work untouched'
+  assert_file "$CLAUDE_TASKS_DIR/$LIFECYCLE_ID.json" 'manifest stays active'
+  assert_equal '0' "$(grep -c '^kill-' "$TMUX_LOG" || true)" 'nothing killed'
+}
+
+test_done_archives_when_all_removed() {
+  lifecycle_task_fixture
+  make_second_repo
+  manifest_add_repo "$LIFECYCLE_ID" "$SECOND_REPO"
+  local worktree result
+  worktree="$(lease_via_cli "$LIFECYCLE_ID" api-server)"
+  result="$(STUB_SESSIONS="$LIFECYCLE_ID" run_task done "$LIFECYCLE_ID")"
+  assert_equal "0
+done $LIFECYCLE_ID" "$result" 'exits 0 and says done'
+  assert_no_file "$worktree" 'worktree removed'
+  assert_equal '1' "$(registered_worktree_count)" 'registration removed'
+  assert_file "$CLAUDE_TASKS_DIR/archive/$LIFECYCLE_ID.json" 'manifest archived'
+  assert_equal "kill-session | -t | =$LIFECYCLE_ID" "$(grep '^kill-' "$TMUX_LOG")" 'owned session killed'
+  assert_file "$SECOND_REPO/README" 'main checkouts untouched'
+}
+
+test_done_refreshes_before_checking() {
+  lifecycle_task_fixture
+  LEASED_PATH="$(lease_via_cli "$LIFECYCLE_ID" api-server)"
+  push_fixture_branch
+  git -C "$FIXTURE_ORIGIN" branch -q -D "$FIXTURE_BRANCH"
+  assert_matches "origin/$FIXTURE_BRANCH" "$(git -C "$LEASED_PATH" branch -r --contains HEAD)" \
+    'stale remote-tracking ref still contains HEAD'
+  assert_equal "1
+kept api-server $LEASED_PATH: unpushed" "$(run_task done "$LIFECYCLE_ID")" \
+    'fetch --prune exposes the deleted branch'
+  assert_file "$LEASED_PATH/feature" 'unpushed work kept'
+}
+
+test_done_keeps_worktree_when_fetch_fails() {
+  lifecycle_task_fixture
+  local worktree
+  worktree="$(lease_via_cli "$LIFECYCLE_ID" api-server)"
+  git -C "$FIXTURE_MAIN" remote set-url origin "$TEST_ROOT/no-such-origin.git"
+  assert_equal "1
+kept api-server $worktree: fetch failed" "$(run_task done "$LIFECYCLE_ID")" 'fetch failure keeps the worktree'
+  assert_file "$worktree" 'worktree kept'
+}
+
+test_done_prunes_missing_worktree_dir() {
+  lifecycle_task_fixture
+  local worktree
+  worktree="$(lease_via_cli "$LIFECYCLE_ID" api-server)"
+  rm -rf "$worktree"
+  assert_equal "0
+done $LIFECYCLE_ID" "$(run_task done "$LIFECYCLE_ID")" 'a vanished worktree does not block done'
+  assert_equal '1' "$(registered_worktree_count)" 'stale registration pruned'
+  assert_file "$CLAUDE_TASKS_DIR/archive/$LIFECYCLE_ID.json" 'manifest archived'
+}
+
+test_done_adhoc_kills_window() {
+  reset_cli_state
+  local id
+  id="$(make_adhoc "$TEST_SESSION_ID" work)"
+  write_state_file "$TEST_SESSION_ID" '%7' working
+  STUB_SESSIONS='work' STUB_LIVE_PANES='%7' "$TASK_BIN" done "$id" >/dev/null
+  assert_equal 'kill-window | -t | %7' "$(grep '^kill-' "$TMUX_LOG")" 'only the claude window killed'
+  assert_file "$CLAUDE_TASKS_DIR/archive/$id.json" 'manifest archived'
+}
+
+# sweep_task <id> <tags-json> [<session-id> <pane> <state>]
+sweep_task() {
+  manifest_create "$1" "$FIXTURE_TOPLEVEL"
+  manifest_set "$1" .tags "$2"
+  [ "$#" -gt 2 ] || return 0
+  manifest_link_session "$1" "$3" "$FIXTURE_TOPLEVEL"
+  write_state_file "$3" "$4" "$5"
+}
+
+test_sweep_only_scratch_and_inactive() {
+  reset_cli_state
+  local result worktree id
+  sweep_task t-aaaaaa '["scratch"]' sess-a '%1' idle
+  sweep_task t-bbbbbb '["scratch"]' sess-b '%2' your-turn
+  sweep_task t-cccccc '["scratch"]' sess-c '%3' working
+  sweep_task t-dddddd '["scratch"]'
+  sweep_task t-eeeeee '["debug"]' sess-e '%5' idle
+  sweep_task t-ffffff '["ops","scratch"]' sess-f '%6' idle
+  write_state_file sess-loose '%9' idle
+  worktree="$(lease_via_cli t-ffffff api-server)"
+  printf 'precious\n' >"$worktree/notes.txt"
+  result="$(STUB_LIVE_PANES='%1 %2 %3 %5 %6 %9' run_task sweep)"
+  assert_equal "0
+swept t-aaaaaa
+swept t-bbbbbb
+swept t-dddddd
+skipped t-ffffff: kept api-server $worktree: dirty
+swept 3, skipped 1" "$result" 'one line per candidate and a count; exit 0 despite a skip'
+  for id in t-aaaaaa t-bbbbbb t-dddddd; do
+    assert_file "$CLAUDE_TASKS_DIR/archive/$id.json" "$id archived"
+  done
+  for id in t-cccccc t-eeeeee t-ffffff; do
+    assert_file "$CLAUDE_TASKS_DIR/$id.json" "$id still active"
+  done
+  assert_equal 'precious' "$(cat "$worktree/notes.txt")" 'skipped work untouched'
+  assert_equal 'swept 0, skipped 1' "$(STUB_LIVE_PANES='%3 %5 %6' run_task sweep | tail -n 1)" \
+    'a second sweep still reports the kept task'
+}
+
 TEST_FUNCTIONS=(
   test_new_id_format
   test_repo_key_strips_trailing_slash
@@ -1562,6 +1842,19 @@ TEST_FUNCTIONS=(
   test_open_repo_key_limits_candidates
   test_open_unknown_repo_key_fails_and_reports
   test_open_tmux_failure_exits_non_zero
+  test_park_kills_owned_session_only
+  test_park_adhoc_kills_window
+  test_resume_rebuilds_add_dirs
+  test_resume_falls_back_to_fresh_claude
+  test_resume_adhoc_gets_own_session
+  test_resume_existing_session_just_switches
+  test_done_removes_safe_keeps_unsafe
+  test_done_archives_when_all_removed
+  test_done_refreshes_before_checking
+  test_done_keeps_worktree_when_fetch_fails
+  test_done_prunes_missing_worktree_dir
+  test_done_adhoc_kills_window
+  test_sweep_only_scratch_and_inactive
 )
 
 run_suite() {
