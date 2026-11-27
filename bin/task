@@ -36,6 +36,7 @@ usage: task create
        task rename <id> <title>
        task meta <id>
        task filter [--get]
+       task open --shell|--nvim|--review <id> [repo-key]
 internal (for the Claude Code hook):
        task _set <id> <jq-path> <json-value>
        task _link <id> <session-id> <launch-dir>
@@ -356,6 +357,95 @@ cmd_filter() {
   write_filter_state "$state"
 }
 
+# --- open ------------------------------------------------------------------------
+
+OPEN_REPO_FILTER="$JQ_REPO_KEYS"'
+  . as $task | repo_keys[] as $key | $task.repos[$key] | [$key, .main, (.worktree // "")] | @tsv'
+UNKNOWN_BRANCH='?'
+
+# open_candidates <id> [<repo-key>]: "<key><TAB><path>" per repo in manifest
+# order, the worktree when it is set and exists, else the main checkout.
+open_candidates() {
+  local id="$1" only_key="${2:-}" key main worktree path found=false
+  while IFS=$'\t' read -r key main worktree; do
+    [ -z "$only_key" ] || [ "$key" = "$only_key" ] || continue
+    found=true
+    path="$main"
+    if [ -n "$worktree" ] && [ -d "$worktree" ]; then path="$worktree"; fi
+    printf '%s\t%s\n' "$key" "$path"
+  done < <(manifest_query "$id" "$OPEN_REPO_FILTER")
+  if [ -n "$only_key" ] && [ "$found" = false ]; then
+    printf 'task %s has no repo %s\n' "$id" "$only_key" >&2
+    return 1
+  fi
+}
+
+# The checked-out branch of <dir>, else its short SHA.
+branch_label() {
+  local label
+  label="$(git -C "$1" branch --show-current 2>/dev/null || true)"
+  [ -n "$label" ] || label="$(git -C "$1" rev-parse --short HEAD 2>/dev/null || true)"
+  printf '%s\n' "${label:-$UNKNOWN_BRANCH}"
+}
+
+# open_choose <candidates>: prints the one "<key><TAB><path>" line to open.
+# Several candidates go through fzf; esc or no match prints nothing.
+open_choose() {
+  local candidates="$1" key path status=0 choice
+  if [ "$(grep -c . <<<"$candidates")" -eq 1 ]; then
+    printf '%s\n' "$candidates"
+    return 0
+  fi
+  choice="$(while IFS=$'\t' read -r key path; do
+    printf '%s\t%s\t%s\n' "$key" "$path" "$(branch_label "$path")"
+  done <<<"$candidates" | "$TASK_FZF" --delimiter '\t' --with-nth 1,2,3 --prompt 'open> ')" || status=$?
+  case "$status" in
+    0) cut -f1,2 <<<"$choice" ;;
+    "$FZF_NO_MATCH_STATUS" | "$FZF_INTERRUPTED_STATUS") return 0 ;;
+    *) printf 'fzf failed with status %s\n' "$status" >&2; return 1 ;;
+  esac
+}
+
+# open_flow <kind> <id> [<repo-key>]: opens or switches to the window.
+open_flow() {
+  local kind="$1" id="$2" only_key="${3:-}" session candidates choice key path suffix
+  suffix="$(window_suffix "$kind")" || return 1
+  session="$(manifest_get "$id" '.tmux_session // empty')" || return 1
+  [ -n "$session" ] || { printf 'task %s has no tmux session\n' "$id" >&2; return 1; }
+  candidates="$(open_candidates "$id" "$only_key")" || return 1
+  [ -n "$candidates" ] || { printf 'task %s has no repos\n' "$id" >&2; return 1; }
+  choice="$(open_choose "$candidates")" || return 1
+  [ -n "$choice" ] || return 0
+  IFS=$'\t' read -r key path <<<"$choice"
+  if [ "$kind" = review ]; then
+    open_review_window "$session" "$key:$suffix" "$path"
+  else
+    open_plain_window "$kind" "$session" "$key:$suffix" "$path"
+  fi
+}
+
+# The failure goes to stderr; without a terminal (picker execute-silent) it
+# also goes to the tmux status line, where the user can see it.
+report_open_failure() {
+  printf 'task: %s\n' "$1" >&2
+  [ -t 2 ] || "$TASK_TMUX" display-message "task: $1" || true
+}
+
+cmd_open() {
+  local kind reason
+  require_arg_count 2 3 "$#"
+  case "$1" in
+    --shell) kind=shell ;;
+    --nvim) kind=nvim ;;
+    --review) kind=review ;;
+    *) usage ;;
+  esac
+  if ! reason="$(open_flow "$kind" "${@:2}" 2>&1)"; then
+    report_open_failure "$reason"
+    exit 1
+  fi
+}
+
 # --- rename and internal subcommands ---------------------------------------------
 
 cmd_rename() {
@@ -424,6 +514,7 @@ main() {
     rename) cmd_rename "$@" ;;
     meta) cmd_meta "$@" ;;
     filter) cmd_filter "$@" ;;
+    open) cmd_open "$@" ;;
     _set) require_arg_count 3 3 "$#"; manifest_set "$@" || exit 1 ;;
     _link) require_arg_count 3 3 "$#"; manifest_link_session "$@" || exit 1 ;;
     _adhoc) cmd_adhoc "$@" ;;

@@ -1339,6 +1339,131 @@ test_create_command_exits_cleanly_without_selection() {
   assert_equal '' "$(manifest_ids)" 'nothing created'
 }
 
+# --- open ---------------------------------------------------------------------
+
+OPEN_NEW_WINDOW_ID='@9'
+
+# Teaches the tmux stub window answers and a review-script stub that logs argv.
+write_open_stubs() {
+  local stub="$TEST_ROOT/stubs/tmux"
+  cat >"$stub" <<'STUB'
+#!/usr/bin/env bash
+joined="$1"
+shift
+for arg in "$@"; do joined="$joined | $arg"; done
+printf '%s\n' "$joined" >>"$TMUX_LOG"
+case "${joined%% *}" in
+  list-panes) for pane in ${STUB_LIVE_PANES:-}; do printf '%s\n' "$pane"; done ;;
+  list-windows) printf '%b' "${STUB_WINDOWS:-}" ;;
+  new-window) printf '%s\n' '@9' ;;
+esac
+exit 0
+STUB
+  export REVIEW_WINDOWS_SCRIPT="$TEST_ROOT/stubs/review"
+  export REVIEW_LOG="$TEST_ROOT/review.log"
+  printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$*" >>"$REVIEW_LOG"\n' >"$REVIEW_WINDOWS_SCRIPT"
+  chmod +x "$REVIEW_WINDOWS_SCRIPT"
+  : >"$REVIEW_LOG"
+  unset STUB_WINDOWS
+}
+
+# open_task_fixture [--worktree]: a task on the fixture repo; sets OPEN_ID and
+# OPEN_WORKTREE (created and recorded only with --worktree).
+open_task_fixture() {
+  reset_cli_state
+  write_open_stubs
+  OPEN_ID="$(manifest_new_id)"
+  manifest_create "$OPEN_ID" "$FIXTURE_MAIN"
+  OPEN_WORKTREE="$TEST_ROOT/worktrees/api-server"
+  if [ "${1:-}" = '--worktree' ]; then
+    mkdir -p "$OPEN_WORKTREE"
+    manifest_set "$OPEN_ID" '.repos["api-server"].worktree' "\"$OPEN_WORKTREE\""
+  fi
+}
+
+new_window_line() {
+  grep '^new-window ' "$TMUX_LOG" || true
+}
+
+test_open_single_candidate_skips_fzf() {
+  open_task_fixture
+  write_fzf_stub
+  rm -f "$FZF_ARGS_LOG"
+  "$TASK_BIN" open --shell "$OPEN_ID"
+  assert_no_file "$FZF_ARGS_LOG" 'fzf is not started for one candidate'
+  assert_matches "new-window \\| -d \\| -P \\| -F \\| #\\{window_id\\} \\| -t \\| $OPEN_ID: \\| -n \\| api-server:sh \\| -c \\| $FIXTURE_MAIN\$" \
+    "$(new_window_line)" 'shell window created in the task session at the main checkout'
+  assert_matches "switch-client \\| -t \\| $OPEN_ID" "$(cat "$TMUX_LOG")" 'client switched to the task session'
+  assert_matches "select-window \\| -t \\| $OPEN_NEW_WINDOW_ID" "$(cat "$TMUX_LOG")" 'window selected by id'
+}
+
+test_open_prefers_worktree_over_main() {
+  open_task_fixture --worktree
+  "$TASK_BIN" open --nvim "$OPEN_ID"
+  assert_matches "-n \\| api-server:nvim \\| -c \\| $OPEN_WORKTREE \\| nvim \\.\$" \
+    "$(new_window_line)" 'nvim window opens nvim . in the worktree'
+}
+
+test_open_missing_worktree_falls_back_to_main() {
+  open_task_fixture --worktree
+  rmdir "$OPEN_WORKTREE"
+  "$TASK_BIN" open --shell "$OPEN_ID"
+  assert_matches "-c \\| $FIXTURE_MAIN\$" "$(new_window_line)" 'main checkout used when the worktree dir is gone'
+}
+
+test_open_existing_window_is_reused() {
+  open_task_fixture
+  STUB_WINDOWS='@1 claude\n@4 api-server:sh\n' "$TASK_BIN" open --shell "$OPEN_ID"
+  assert_equal '' "$(new_window_line)" 'no window created'
+  assert_matches "select-window \\| -t \\| @4" "$(cat "$TMUX_LOG")" 'existing window selected by id'
+  assert_matches "switch-client \\| -t \\| $OPEN_ID" "$(cat "$TMUX_LOG")" 'client switched to the task session'
+}
+
+test_open_review_delegates_with_session_and_name() {
+  open_task_fixture --worktree
+  "$TASK_BIN" open --review "$OPEN_ID"
+  assert_equal "--session $OPEN_ID --name api-server:review --focus $OPEN_WORKTREE" \
+    "$(cat "$REVIEW_LOG")" 'review script gets session, name and focus'
+  assert_equal '' "$(new_window_line)" 'no plain window created for review'
+}
+
+test_open_several_candidates_use_fzf_with_branch_column() {
+  open_task_fixture
+  make_second_repo
+  manifest_add_repo "$OPEN_ID" "$SECOND_REPO"
+  write_fzf_stub
+  STUB_FZF_OUTPUT="frontend\t$SECOND_REPO\tmain\n" "$TASK_BIN" open --shell "$OPEN_ID"
+  assert_matches "-n \\| frontend:sh \\| -c \\| $SECOND_REPO\$" "$(new_window_line)" 'chosen repo opens'
+  assert_matches '--with-nth' "$(cat "$FZF_ARGS_LOG")" 'fzf shows all three columns'
+  assert_equal '0' "$(STUB_FZF_STATUS=130 status_of "$TASK_BIN" open --shell "$OPEN_ID")" 'esc exits 0'
+}
+
+test_open_repo_key_limits_candidates() {
+  open_task_fixture
+  make_second_repo
+  manifest_add_repo "$OPEN_ID" "$SECOND_REPO"
+  write_fzf_stub
+  rm -f "$FZF_ARGS_LOG"
+  "$TASK_BIN" open --shell "$OPEN_ID" frontend
+  assert_no_file "$FZF_ARGS_LOG" 'no fzf with a repo key'
+  assert_matches "-n \\| frontend:sh" "$(new_window_line)" 'keyed repo opens'
+}
+
+test_open_unknown_repo_key_fails_and_reports() {
+  open_task_fixture
+  local message
+  message="$("$TASK_BIN" open --shell "$OPEN_ID" nope 2>&1 || true)"
+  assert_equal '1' "$(status_of "$TASK_BIN" open --shell "$OPEN_ID" nope)" 'unknown key exits 1'
+  assert_matches 'no repo nope' "$message" 'message names the repo key'
+  assert_matches 'display-message \| task: .*no repo nope' "$(cat "$TMUX_LOG")" 'failure shown in tmux without a terminal'
+}
+
+test_open_tmux_failure_exits_non_zero() {
+  open_task_fixture
+  printf '#!/usr/bin/env bash\nexit 1\n' >"$TASK_TMUX"
+  assert_equal '1' "$(status_of "$TASK_BIN" open --shell "$OPEN_ID")" 'tmux failure exits 1'
+}
+
 TEST_FUNCTIONS=(
   test_new_id_format
   test_repo_key_strips_trailing_slash
@@ -1428,6 +1553,15 @@ TEST_FUNCTIONS=(
   test_create_command_enter_path_uses_the_meta_screen
   test_create_command_esc_on_the_meta_screen_creates_nothing
   test_create_command_exits_cleanly_without_selection
+  test_open_single_candidate_skips_fzf
+  test_open_prefers_worktree_over_main
+  test_open_missing_worktree_falls_back_to_main
+  test_open_existing_window_is_reused
+  test_open_review_delegates_with_session_and_name
+  test_open_several_candidates_use_fzf_with_branch_column
+  test_open_repo_key_limits_candidates
+  test_open_unknown_repo_key_fails_and_reports
+  test_open_tmux_failure_exits_non_zero
 )
 
 run_suite() {
