@@ -62,10 +62,12 @@ require_arg_count() {
   [ "$3" -ge "$1" ] && [ "$3" -le "$2" ] || usage
 }
 
-# Runs a jq filter (with optional jq args) over a manifest, read-only.
+# Runs a jq filter (with optional jq args) over a manifest, read-only. The id
+# is validated first, so a path-like one never reads outside the tasks dir.
 manifest_query() {
   local id="$1" filter="$2"
   shift 2
+  manifest_valid_id "$id" || return 1
   "$JQ" -r "$@" "$filter" "$(manifest_path "$id")"
 }
 

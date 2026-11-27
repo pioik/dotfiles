@@ -1265,6 +1265,16 @@ test_filter_file_is_normalized_on_read() {
   unset XDG_CACHE_HOME
 }
 
+test_manifest_reads_validate_the_id() {
+  reset_cli_state
+  export SCREEN_TTY="$TEST_ROOT/screen.out"
+  printf '{"title": "outside", "prio": "low", "tags": []}\n' >"$TEST_ROOT/outside.json"
+  local errors
+  errors="$("$TASK_BIN" meta ../outside 2>&1 </dev/null || true)"
+  assert_matches 'invalid manifest id: \.\./outside' "$errors" 'a path-like id is refused before any read'
+  assert_equal '' "$(grep -F 'outside' "$SCREEN_TTY" || true)" 'nothing outside the tasks dir is shown'
+}
+
 test_meta_drops_unknown_tags_from_the_manifest() {
   reset_cli_state
   export SCREEN_TTY="$TEST_ROOT/screen.out"
@@ -2030,6 +2040,7 @@ TEST_FUNCTIONS=(
   test_meta_command_clears_ephemeral
   test_filter_command_reads_and_writes_the_filter_file
   test_filter_file_is_normalized_on_read
+  test_manifest_reads_validate_the_id
   test_meta_drops_unknown_tags_from_the_manifest
   test_screen_header_strips_control_characters
   test_selected_refinement_keeps_columns_aligned
