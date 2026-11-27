@@ -51,8 +51,11 @@ create_dispatch() {
 # create_pick: runs fzf over the candidate dirs; prints the expect key, then
 # the chosen dirs. Returns fzf's status.
 create_pick() {
-  "$CREATE_DIRS_BIN" | "$TASK_FZF" --multi --expect="$CREATE_QUICK_KEY,enter" \
-    --prompt 'new task> ' --header "⏎ details  $CREATE_QUICK_KEY scratch  tab mark"
+  # Process substitution, not a pipe: with pipefail a lister killed by SIGPIPE
+  # (the user picked before it finished) must not mask fzf's own status.
+  "$TASK_FZF" --multi --expect="$CREATE_QUICK_KEY,enter" \
+    --prompt 'new task> ' --header "⏎ details  $CREATE_QUICK_KEY scratch  tab mark" \
+    < <("$CREATE_DIRS_BIN")
 }
 
 cmd_create() {
