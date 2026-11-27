@@ -84,6 +84,7 @@ if [ "\${STUB_TASK_EXIT:-0}" != 0 ]; then
   exit "\$STUB_TASK_EXIT"
 fi
 if [ "\$1" = _set ] && [ "\${STUB_SET_EXIT:-0}" != 0 ]; then exit "\$STUB_SET_EXIT"; fi
+if [ "\$1" = _link ] && [ "\${STUB_LINK_EXIT:-0}" != 0 ]; then exit "\$STUB_LINK_EXIT"; fi
 case "\$1" in
   _id-for-session|_adhoc) [ -z "\${STUB_TASK_ID:-}" ] || printf '%s\n' "\$STUB_TASK_ID" ;;
   _context) printf '%s\n' "\${STUB_CONTEXT:-}" ;;
@@ -692,6 +693,15 @@ test_startup_links_when_the_task_claude_is_gone() {
   assert_equal "$CONTEXT_TEXT" "$(output_field .hookSpecificOutput.additionalContext)" 'and gets the context'
 }
 
+test_failed_clear_hand_over_falls_back_to_adhoc() {
+  reset_state
+  printf '%s\n' "$TASK_ID" >"$CLAUDE_SESSIONS_DIR/pane-7.task"
+  TMUX_PANE='%7' STUB_LINK_EXIT=1 STUB_TASK_ID='t-cccccc' STUB_CONTEXT="$CONTEXT_TEXT" start_session '' clear
+  assert_equal "_link | $TASK_ID | $SESSION_ID | $LAUNCH_DIR
+_adhoc | $SESSION_ID | $LAUNCH_DIR | $TMUX_SESSION_NAME
+_context | t-cccccc" "$(task_calls)" 'a failed _link falls back to a new ad hoc task'
+}
+
 run_suite() {
   test_session_title_is_recorded
   test_session_title_on_session_start
@@ -731,6 +741,7 @@ run_suite() {
   test_clear_with_task_id_still_ends_and_relinks
   test_nested_claude_does_not_take_over_the_task
   test_startup_links_when_the_task_claude_is_gone
+  test_failed_clear_hand_over_falls_back_to_adhoc
 }
 
 setup_stubs

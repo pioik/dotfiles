@@ -281,23 +281,30 @@ take_cleared_task_id() {
   printf '%s' "$id"
 }
 
+# Links the task to this session; fails when _link does.
 link_task() {
-  run_task _link "$1" "$sid" "$(launch_dir)" >/dev/null || true
-  printf '%s' "$1"
+  run_task _link "$1" "$sid" "$(launch_dir)" >/dev/null
+}
+
+# Prints the id of a new (or this session's existing) ad hoc task, or nothing.
+start_adhoc_task() {
+  run_task _adhoc "$sid" "$(launch_dir)" "$(tmux_session_name)" | first_line || true
 }
 
 # Links (task new, or a task handed over by /clear) or creates (ad hoc, tmux
-# only) the session's task. Prints its id.
+# only) the session's task. Prints its id. A CLAUDE_TASK_ID task keeps its id
+# even when _link fails; a failed /clear hand-over gets an ad hoc task instead.
 link_started_session() {
   local cleared_id
   if [ -n "${CLAUDE_TASK_ID:-}" ]; then
-    link_task "$CLAUDE_TASK_ID"
+    link_task "$CLAUDE_TASK_ID" || true
+    printf '%s' "$CLAUDE_TASK_ID"
   elif [ -n "${TMUX_PANE:-}" ]; then
     cleared_id="$(take_cleared_task_id)"
-    if is_task_id "$cleared_id"; then
-      link_task "$cleared_id"
+    if is_task_id "$cleared_id" && link_task "$cleared_id"; then
+      printf '%s' "$cleared_id"
     else
-      run_task _adhoc "$sid" "$(launch_dir)" "$(tmux_session_name)" | first_line || true
+      start_adhoc_task
     fi
   fi
 }
