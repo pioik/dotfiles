@@ -84,7 +84,10 @@ lock_is_stale() {
 manifest_lock() {
   local lock_dir attempt broke_stale=false
   lock_dir="$(manifest_dir)/.lock.$1"
-  mkdir -p "$(manifest_dir)" || return 1
+  if [ ! -d "$(manifest_dir)" ]; then
+    printf 'manifest %s not found (no tasks directory)\n' "$1" >&2
+    return 1
+  fi
   for ((attempt = 0; attempt < LOCK_SPIN_ATTEMPTS; attempt++)); do
     mkdir "$lock_dir" 2>/dev/null && return 0
     if [ "$broke_stale" = false ] && lock_is_stale "$lock_dir"; then
@@ -142,6 +145,7 @@ manifest_transform() {
 # lock. The file is replaced only when the transform succeeds, and never
 # recreated if it was archived while this writer waited for the lock.
 manifest_update() {
+  manifest_require_args 'manifest_update <id> <jq-filter> [jq-args...]' 2 "$#" "$UNBOUNDED_ARGS" || return 1
   local id="$1" filter="$2" file output status=0
   shift 2
   manifest_valid_id "$id" || return 1
@@ -170,7 +174,7 @@ manifest_set() {
 }
 
 manifest_create() {
-  manifest_require_args 'manifest_create <id> <repo-dir>...' 2 "$#" "$UNBOUNDED_ARGS"|| return 1
+  manifest_require_args 'manifest_create <id> <repo-dir>...' 2 "$#" "$UNBOUNDED_ARGS" || return 1
   local id="$1" first_key main_dir key repos_json='{}'
   shift
   manifest_valid_id "$id" || return 1

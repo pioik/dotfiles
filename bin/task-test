@@ -267,6 +267,25 @@ test_missing_arguments_return_usage_error() {
   assert_no_file "$CLAUDE_TASKS_DIR/t-aaaaaa.json" 'nothing created'
 }
 
+test_update_without_filter_returns_usage_error() {
+  reset_state
+  manifest_create t-aaaaaa /x/api-server
+  local message status=0
+  message="$(manifest_update t-aaaaaa 2>&1)" || status=$?
+  assert_equal '1' "$status" 'update without filter fails'
+  assert_matches 'usage: manifest_update' "$message" 'usage message printed'
+}
+
+test_set_on_missing_tasks_dir_fails_cleanly() {
+  export CLAUDE_TASKS_DIR="$TEST_ROOT/never-created"
+  rm -rf "$CLAUDE_TASKS_DIR"
+  local message status=0
+  message="$(manifest_set t-aaaaaa .prio '"low"' 2>&1)" || status=$?
+  assert_equal '1' "$status" 'set fails without tasks dir'
+  assert_matches 'not found' "$message" 'message is clear'
+  assert_no_file "$CLAUDE_TASKS_DIR" 'tasks dir not created by a failed set'
+}
+
 test_invalid_ids_are_rejected() {
   reset_state
   local bad_id message status=0
@@ -310,6 +329,8 @@ TEST_FUNCTIONS=(
   test_update_after_archive_does_not_recreate
   test_archive_respects_the_writers_lock
   test_missing_arguments_return_usage_error
+  test_update_without_filter_returns_usage_error
+  test_set_on_missing_tasks_dir_fails_cleanly
   test_invalid_ids_are_rejected
   test_set_is_atomic_under_concurrent_writes
   test_stale_lock_is_broken
