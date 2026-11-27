@@ -101,6 +101,7 @@ case "$1" in
   list-panes) printf '%s\n' "$LIVE_PANE" ;;
   new-window) printf '%s\n' '@9' ;;
   list-windows) printf '%s\n' "$STUB_WINDOWS" ;;
+  show-options) printf '%s\n' "${STUB_TASK_OPTION:-}" ;;
   display-message)
     case "${*: -1}" in
       '#{session_name}') printf '%s\n' "$STUB_SESSION" ;;
@@ -276,10 +277,11 @@ test_enter_jumps_live_and_resumes_dormant() {
   assert_not_contains 'resume t2' "$(cat "$TASK_LOG")" 'live row is not resumed'
 }
 
-test_unregistered_row_uses_kill_target() {
+test_unregistered_row_kills_only_its_pane() {
   reset_state
-  "$PICKER" --done '' "$LIVE_PANE" < /dev/null > /dev/null
-  assert_contains "kill-window -t $LIVE_PANE" "$(cat "$TMUX_LOG")" 'unregistered row is killed like today'
+  STUB_TASK_OPTION='t-aaaaaa' "$PICKER" --done '' "$LIVE_PANE" < /dev/null > /dev/null
+  assert_contains "kill-pane -t $LIVE_PANE" "$(cat "$TMUX_LOG")" 'unregistered row kills its own pane'
+  assert_not_contains 'kill-session' "$(cat "$TMUX_LOG")" "a task's tmux session is never killed for it"
   assert_not_contains 'done' "$(cat "$TASK_LOG")" 'no task done for an unregistered row'
 }
 
@@ -455,7 +457,7 @@ run_suite() {
   test_row_fields_are_id_pane_display
   test_header_shows_filter
   test_enter_jumps_live_and_resumes_dormant
-  test_unregistered_row_uses_kill_target
+  test_unregistered_row_kills_only_its_pane
   test_done_wrapper_pauses_only_on_kept
   test_sweep_wrapper_pauses_only_on_skipped
   test_task_keys_ignore_unregistered_rows

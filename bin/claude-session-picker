@@ -153,19 +153,12 @@ preview_row() {
   "$JQ" '.repos // {} | map_values({main, worktree})' "$manifest"
 }
 
-# A task session owns its whole tmux session, so take that down; an ad-hoc
-# one is only a pane in somebody else's session, so take down just its window.
-kill_target() {
+# An unregistered claude never owns the tmux session it runs in (it may be a
+# task's), so only its own pane goes; killing whole sessions is `task done`'s.
+kill_unregistered_pane() {
   local pane="$1"
   [ -n "$pane" ] || return 0
-  local sess
-  sess="$("$TASK_TMUX" display-message -p -t "$pane" '#{session_name}' 2>/dev/null || true)"
-  [ -n "$sess" ] || return 0
-  if [ -n "$("$TASK_TMUX" show-options -t "$sess" -qv @claude_task 2>/dev/null)" ]; then
-    "$TASK_TMUX" kill-session -t "$sess" 2>/dev/null || true
-  else
-    "$TASK_TMUX" kill-window -t "$pane" 2>/dev/null || true
-  fi
+  run_reporting_failure "$TASK_TMUX" kill-pane -t "$pane"
 }
 
 jump() {
@@ -252,11 +245,11 @@ wait_for_key() {
 }
 
 # ctrl-x: `task done`, pausing when a worktree was kept; an unregistered row
-# is killed as before.
+# loses only its pane.
 done_row() {
   local id="$1" pane="$2"
   if [ -z "$id" ]; then
-    kill_target "$pane"
+    kill_unregistered_pane "$pane" || true
     return 0
   fi
   "$TASK_BIN" done "$id" || wait_for_key
