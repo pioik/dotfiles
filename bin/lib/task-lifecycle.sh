@@ -175,23 +175,66 @@ resume_session_name() {
   fi
 }
 
+# Prints the task's launch dir; fails when it is unset or gone.
+resume_launch_dir() {
+  local launch_dir
+  launch_dir="$(manifest_get "$1" '.launch_dir // empty')" || return 1
+  if [ ! -d "$launch_dir" ]; then
+    printf 'task: launch dir of %s is missing: %s\n' "$1" "${launch_dir:-unset}" >&2
+    return 1
+  fi
+  printf '%s\n' "$launch_dir"
+}
+
+# task_resume_command <id> <launch-dir>: resume_command with the task's
+# session id and add-dirs.
+task_resume_command() {
+  local id="$1" launch_dir="$2" session_id dirs=()
+  session_id="$(manifest_get "$id" '.session_id // empty')" || return 1
+  mapfile -t dirs < <(resume_add_dirs "$id" "$launch_dir")
+  resume_command "$id" "$session_id" ${dirs[@]+"${dirs[@]}"}
+}
+
+# The session outlived its claude (/exit drops the window to a shell): resume
+# the conversation in a new claude window there and select it by id.
+resume_in_session() {
+  local id="$1" session="$2" launch_dir command window_id
+  launch_dir="$(resume_launch_dir "$id")" || return 1
+  command="$(task_resume_command "$id" "$launch_dir")" || return 1
+  if ! window_id="$("$TASK_TMUX" new-window -d -P -F '#{window_id}' -t "$(exact_session "$session"):" \
+    -n "$CLAUDE_WINDOW_NAME" -c "$launch_dir" "$command")"; then
+    printf 'task: could not start claude in tmux session %s\n' "$session" >&2
+    return 1
+  fi
+  "$TASK_TMUX" select-window -t "$window_id"
+}
+
+# A session whose claude still runs (parked but live) is only switched to.
+resume_existing_session() {
+  local id="$1" session="$2" pane
+  pane="$(task_live_pane "$id")" || exit 1
+  if [ -n "$pane" ]; then
+    printf 'task: the claude of %s still runs in tmux session %s; switching to it\n' "$id" "$session" >&2
+  else
+    resume_in_session "$id" "$session" || exit 1
+  fi
+  manifest_update "$id" '.parked = false' || exit 1
+  switch_to "$session"
+}
+
 cmd_resume() {
   require_arg_count 1 1 "$#"
-  local id="$1" session launch_dir session_id dirs=()
+  local id="$1" session launch_dir command
   manifest_valid_id "$id" || exit 1
   session="$(resume_session_name "$id")" || exit 1
   if "$TASK_TMUX" has-session -t "$(exact_session "$session")" 2>/dev/null; then
-    printf 'task: tmux session %s already exists; switching to it\n' "$session" >&2
-    manifest_update "$id" '.parked = false' || exit 1
-    switch_to "$session"
+    resume_existing_session "$id" "$session"
     return
   fi
-  launch_dir="$(manifest_get "$id" '.launch_dir // empty')" || exit 1
-  [ -d "$launch_dir" ] || die "launch dir of $id is missing: ${launch_dir:-unset}"
-  session_id="$(manifest_get "$id" '.session_id // empty')" || exit 1
-  mapfile -t dirs < <(resume_add_dirs "$id" "$launch_dir")
-  "$TASK_TMUX" new-session -ds "$session" -c "$launch_dir" -n "$CLAUDE_WINDOW_NAME" \
-    "$(resume_command "$id" "$session_id" ${dirs[@]+"${dirs[@]}"})" || die "could not start tmux session $session"
+  launch_dir="$(resume_launch_dir "$id")" || exit 1
+  command="$(task_resume_command "$id" "$launch_dir")" || exit 1
+  "$TASK_TMUX" new-session -ds "$session" -c "$launch_dir" -n "$CLAUDE_WINDOW_NAME" "$command" ||
+    die "could not start tmux session $session"
   "$TASK_TMUX" set-option -t "$session" "$TASK_TMUX_OPTION" "$id"
   manifest_update "$id" '.parked = false | .tmux_session = $session | .owns_tmux_session = true' \
     --arg session "$session" || exit 1

@@ -705,6 +705,7 @@ SNIPPET_MAX_LENGTH=60
 # to $TMUX_LOG, answers list-panes with $STUB_LIVE_PANES and has-session
 # -t =<name> with success only for names listed in $STUB_SESSIONS; list-panes
 # fails when $STUB_LIST_PANES_FAIL is set.
+# new-window prints the window id @9.
 # display-message -p answers #{session_name} with $STUB_PANE_SESSION (failing,
 # like a gone pane, when unset) and #{pane_current_command} with
 # $STUB_PANE_COMMAND (default claude). A kill-* while $STUB_KILL_CHECK_FILE
@@ -733,6 +734,7 @@ if [ "${joined%% *}" = 'display-message' ] && [ "$1" = '-p' ]; then
   esac
 fi
 case "${joined%% *}" in
+  new-window) printf '%s\n' '@9' ;;
   kill-*) [ -z "${STUB_KILL_CHECK_FILE:-}" ] || [ ! -e "$STUB_KILL_CHECK_FILE" ] ||
     printf 'manifest-active-at-kill\n' >>"$TMUX_LOG" ;;
 esac
@@ -1652,15 +1654,29 @@ test_resume_adhoc_gets_own_session() {
   assert_equal '0' "$(grep -c 'work' "$TMUX_LOG" || true)" "the user's session is left alone"
 }
 
-test_resume_existing_session_just_switches() {
+test_resume_parked_live_session_just_switches() {
   lifecycle_task_fixture
   manifest_set "$LIFECYCLE_ID" .parked true
+  write_state_file "$TEST_SESSION_ID" '%3' working
+  local status=0
+  STUB_SESSIONS="$LIFECYCLE_ID" STUB_LIVE_PANES='%3' "$TASK_BIN" resume "$LIFECYCLE_ID" 2>/dev/null || status=$?
+  assert_equal '0' "$status" 'exits 0'
+  assert_equal '' "$(new_session_line)" 'no second session created'
+  assert_equal '' "$(grep '^new-window ' "$TMUX_LOG" || true)" 'no claude started next to the live one'
+  assert_equal "switch-client | -t | $LIFECYCLE_ID" "$(tail -n 1 "$TMUX_LOG")" 'switches to the existing session'
+  assert_equal 'false' "$(manifest_get "$LIFECYCLE_ID" .parked)" 'parked cleared'
+}
+
+test_resume_restarts_claude_in_surviving_session() {
+  lifecycle_task_fixture
   local status=0
   STUB_SESSIONS="$LIFECYCLE_ID" "$TASK_BIN" resume "$LIFECYCLE_ID" 2>/dev/null || status=$?
   assert_equal '0' "$status" 'exits 0'
   assert_equal '' "$(new_session_line)" 'no second session created'
-  assert_equal "switch-client | -t | $LIFECYCLE_ID" "$(tail -n 1 "$TMUX_LOG")" 'switches to the existing session'
-  assert_equal 'false' "$(manifest_get "$LIFECYCLE_ID" .parked)" 'parked cleared'
+  assert_equal "new-window | -d | -P | -F | #{window_id} | -t | =$LIFECYCLE_ID: | -n | claude | -c | $FIXTURE_TOPLEVEL | $CLAUDE_ENV --resume $TEST_SESSION_ID || $CLAUDE_ENV; exec \$SHELL" \
+    "$(grep '^new-window ' "$TMUX_LOG" || true)" 'the conversation resumes in a new claude window of the session'
+  assert_equal "select-window | -t | @9
+switch-client | -t | $LIFECYCLE_ID" "$(tail -n 2 "$TMUX_LOG")" 'selects the new window by id, then switches'
 }
 
 test_parked_adhoc_task_survives_end() {
@@ -1997,7 +2013,8 @@ TEST_FUNCTIONS=(
   test_resume_rebuilds_add_dirs
   test_resume_falls_back_to_fresh_claude
   test_resume_adhoc_gets_own_session
-  test_resume_existing_session_just_switches
+  test_resume_parked_live_session_just_switches
+  test_resume_restarts_claude_in_surviving_session
   test_parked_adhoc_task_survives_end
   test_done_removes_safe_keeps_unsafe
   test_done_archives_when_all_removed
