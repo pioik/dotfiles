@@ -43,9 +43,9 @@ default_branch() {
   return 1
 }
 
-# Checks everything that can fail before a worktree is created.
+# Checks everything that can fail before anything is created.
 worktree_lease_preflight() {
-  local main_dir="$1" path="$2"
+  local main_dir="$1"
   if ! git -C "$main_dir" remote get-url "$WORKTREE_REMOTE" >/dev/null 2>&1; then
     printf 'cannot lease a worktree: %s has no %s remote\n' "$main_dir" "$WORKTREE_REMOTE" >&2
     return 1
@@ -54,20 +54,27 @@ worktree_lease_preflight() {
     printf 'cannot lease a worktree: git fetch failed in %s\n' "$main_dir" >&2
     return 1
   fi
-  if [ -e "$path" ]; then
-    printf 'cannot lease a worktree: %s already exists\n' "$path" >&2
+}
+
+# Claims the path atomically: plain mkdir fails if anything is already there,
+# so the lease never adopts (or later deletes) a directory it did not create.
+worktree_claim_path() {
+  local path="$1"
+  mkdir -p "${path%/*}" || return 1
+  if ! mkdir "$path" 2>/dev/null; then
+    printf 'cannot lease a worktree: %s already exists or cannot be created\n' "$path" >&2
     return 1
   fi
 }
 
-# Undoes a half-finished lease. Only called for a path that did not exist
-# before this lease started, so everything there was created by git just now.
-worktree_lease_rollback() {
+# Undoes a failed `worktree add`: drops the registration and the claimed dir,
+# but only while it is still empty (rmdir), so foreign content survives.
+worktree_release_claim() {
   local main_dir="$1" path="$2"
-  if [ -e "$path" ]; then
-    git -C "$main_dir" worktree remove "$path" >/dev/null 2>&1 || rm -rf "$path"
-  fi
   git -C "$main_dir" worktree prune
+  if [ -d "$path" ] && ! rmdir "$path" 2>/dev/null; then
+    printf 'left %s in place: it is not empty\n' "$path" >&2
+  fi
 }
 
 # worktree_lease <main-dir> <id>: prints "<path>\t<start-commit>".
@@ -76,13 +83,17 @@ worktree_lease() {
   local main_dir="${1%/}" id="$2" path default start
   manifest_valid_id "$id" || return 1
   path="$(worktree_root)/$(repo_key "$main_dir")-$id"
-  worktree_lease_preflight "$main_dir" "$path" || return 1
+  worktree_lease_preflight "$main_dir" || return 1
   default="$(default_branch "$main_dir")" || return 1
-  mkdir -p "$(worktree_root)" || return 1
-  if ! git -C "$main_dir" worktree add --quiet --detach "$path" "$default" ||
-    ! start="$(git -C "$path" rev-parse --verify HEAD)"; then
+  worktree_claim_path "$path" || return 1
+  if ! git -C "$main_dir" worktree add --quiet --detach "$path" "$default"; then
     printf 'cannot lease a worktree: git worktree add %s failed\n' "$path" >&2
-    worktree_lease_rollback "$main_dir" "$path"
+    worktree_release_claim "$main_dir" "$path"
+    return 1
+  fi
+  if ! start="$(git -C "$path" rev-parse --verify HEAD)"; then
+    printf 'cannot lease a worktree: no HEAD in new worktree %s\n' "$path" >&2
+    git -C "$main_dir" worktree remove "$path"
     return 1
   fi
   printf '%s\t%s\n' "$path" "$start"

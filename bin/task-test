@@ -495,6 +495,29 @@ test_lease_failure_leaves_nothing_behind() {
   assert_equal '1' "$(registered_worktree_count)" 'no worktree registered'
 }
 
+# Runs worktree_lease with a git wrapper that, right before `worktree add`,
+# lets a stranger put a file at the target path (the preflight/add race).
+lease_with_intruder() {
+  (
+    git() {
+      if [ "$3 $4" = 'worktree add' ]; then
+        local target="${*: -2:1}"
+        mkdir -p "$target"
+        printf 'keep\n' >"$target/stranger.txt"
+      fi
+      command git "$@"
+    }
+    worktree_lease "$FIXTURE_MAIN" "$FIXTURE_TASK_ID"
+  )
+}
+
+test_lease_rollback_spares_content_it_did_not_create() {
+  reset_git_fixture
+  assert_equal '1' "$(status_of lease_with_intruder)" 'lease fails when the path is taken mid-lease'
+  assert_equal 'keep' "$(cat "$(expected_lease_path)/stranger.txt" 2>/dev/null)" 'foreign content survives rollback'
+  assert_equal '1' "$(registered_worktree_count)" 'no worktree registered'
+}
+
 test_lease_rejects_invalid_id() {
   reset_git_fixture
   assert_equal '1' "$(status_of worktree_lease "$FIXTURE_MAIN" '../escape')" 'path-like id rejected'
@@ -685,6 +708,7 @@ TEST_FUNCTIONS=(
   test_lease_fetch_failure_fails_cleanly
   test_lease_refuses_existing_path
   test_lease_failure_leaves_nothing_behind
+  test_lease_rollback_spares_content_it_did_not_create
   test_lease_rejects_invalid_id
   test_safe_when_untouched
   test_safe_when_pushed
