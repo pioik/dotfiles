@@ -4,6 +4,8 @@ set -euo pipefail
 
 STATE_DIR="${CLAUDE_SESSIONS_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/claude-sessions}"
 JQ="${JQ:-/usr/bin/jq}"
+TASK_TMUX="${TASK_TMUX:-tmux}"
+SCRIPT_DIR="$(dirname "$(realpath "$0")")"
 NOW="${CLAUDE_SESSIONS_NOW:-$(date +%s)}"
 
 RED=$'\e[31m'; YEL=$'\e[33m'; BLU=$'\e[34m'; GRY=$'\e[90m'; RST=$'\e[0m'
@@ -65,7 +67,7 @@ rel_age() {
   fi
 }
 
-live_panes() { tmux list-panes -a -F '#{pane_id}' 2>/dev/null || true; }
+live_panes() { "$TASK_TMUX" list-panes -a -F '#{pane_id}' 2>/dev/null || true; }
 
 # clip $1 to $2 chars (ellipsis) or pad to exactly $2 chars
 clip_pad() {
@@ -77,36 +79,45 @@ clip_pad() {
   fi
 }
 
+# Prints the sort keys and one picker row for a state file, tab-separated:
+# rank, updated_at, file, pane, display. Prints nothing if the filter hides it.
+format_row_with_sort_keys() {
+  local f="$1" mode; mode="$(read_filter)"
+  local pane state project name label prompt updated
+  pane="$("$JQ" -r '.pane // ""' "$f")"
+  state="$("$JQ" -r '.state // "idle"' "$f")"
+  project="$("$JQ" -r '.project // "?"' "$f")"
+  name="$("$JQ" -r '.name // ""' "$f")"
+  [ "$mode" = all ] || [ -n "$name" ] || return 0
+  label="${name:-$project}"
+  prompt="$("$JQ" -r '.prompt // ""' "$f")"
+  updated="$("$JQ" -r '.updated_at // 0' "$f")"
+  prompt="${prompt//$'\t'/ }"; prompt="${prompt//$'\n'/ }"
+  local snippet="${prompt:0:60}"
+  local rank; rank="$(state_rank "$state")"
+  local color; color="$(state_color "$state")"
+  local age; age="$(rel_age "$updated")"
+  printf '%s\t%s\t%s\t%s\t%s● %s %-10s %-62s %8s%s\n' \
+    "$rank" "$updated" "$f" "$pane" \
+    "$color" "$(clip_pad "$label" 32)" "$state" "$snippet" "$age" "$RST"
+}
+
 build_rows() {
   [ -d "$STATE_DIR" ] || return 0
   local live; live="$(live_panes)"
-  local mode; mode="$(read_filter)"
-  local f
+  local f pane
   for f in "$STATE_DIR"/*.json; do
     [ -e "$f" ] || continue
-    local pane state project name label prompt updated
     pane="$("$JQ" -r '.pane // ""' "$f")"
     if [ -z "$pane" ] || ! grep -qxF "$pane" <<<"$live"; then
       rm -f "$f"
       continue
     fi
-    state="$("$JQ" -r '.state // "idle"' "$f")"
-    project="$("$JQ" -r '.project // "?"' "$f")"
-    name="$("$JQ" -r '.name // ""' "$f")"
-    [ "$mode" = all ] || [ -n "$name" ] || continue
-    label="${name:-$project}"
-    prompt="$("$JQ" -r '.prompt // ""' "$f")"
-    updated="$("$JQ" -r '.updated_at // 0' "$f")"
-    prompt="${prompt//$'\t'/ }"; prompt="${prompt//$'\n'/ }"
-    local snippet="${prompt:0:60}"
-    local rank; rank="$(state_rank "$state")"
-    local color; color="$(state_color "$state")"
-    local age; age="$(rel_age "$updated")"
-    printf '%s\t%s\t%s\t%s\t%s● %s %-10s %-62s %8s%s\n' \
-      "$rank" "$updated" "$f" "$pane" \
-      "$color" "$(clip_pad "$label" 32)" "$state" "$snippet" "$age" "$RST"
+    format_row_with_sort_keys "$f"
   done | sort -t$'\t' -k1,1n -k2,2nr | cut -f3-
 }
+
+format_row() { format_row_with_sort_keys "$1" | cut -f3-; }
 
 # stream the selected session's pane content; fzf kills this loop when the
 # cursor moves to another row, and --preview-window=follow tracks the bottom
@@ -114,7 +125,7 @@ watch_pane() {
   local pane="$1"
   [ -n "$pane" ] || { echo "No pane recorded for this session."; return 0; }
   while :; do
-    tmux capture-pane -pe -t "$pane" 2>/dev/null || { echo "Pane $pane is gone."; return 0; }
+    "$TASK_TMUX" capture-pane -pe -t "$pane" 2>/dev/null || { echo "Pane $pane is gone."; return 0; }
     sleep 1
   done
 }
@@ -125,12 +136,12 @@ kill_target() {
   local pane="$1"
   [ -n "$pane" ] || return 0
   local sess
-  sess="$(tmux display-message -p -t "$pane" '#{session_name}' 2>/dev/null || true)"
+  sess="$("$TASK_TMUX" display-message -p -t "$pane" '#{session_name}' 2>/dev/null || true)"
   [ -n "$sess" ] || return 0
-  if [ -n "$(tmux show-options -t "$sess" -qv @claude_name 2>/dev/null)" ]; then
-    tmux kill-session -t "$sess" 2>/dev/null || true
+  if [ -n "$("$TASK_TMUX" show-options -t "$sess" -qv @claude_name 2>/dev/null)" ]; then
+    "$TASK_TMUX" kill-session -t "$sess" 2>/dev/null || true
   else
-    tmux kill-window -t "$pane" 2>/dev/null || true
+    "$TASK_TMUX" kill-window -t "$pane" 2>/dev/null || true
   fi
 }
 
@@ -170,21 +181,21 @@ kill_unnamed() {
   local pane
   while read -r pane; do
     [ -n "$pane" ] || continue
-    tmux kill-window -t "$pane" 2>/dev/null || true
+    "$TASK_TMUX" kill-window -t "$pane" 2>/dev/null || true
   done <<<"$panes"
 }
 
 jump() {
   local pane="$1"
   local sess
-  sess="$(tmux display-message -p -t "$pane" '#{session_name}' 2>/dev/null || true)"
+  sess="$("$TASK_TMUX" display-message -p -t "$pane" '#{session_name}' 2>/dev/null || true)"
   if [ -z "$sess" ]; then
     echo "Pane $pane is gone." >&2
     return 1
   fi
-  tmux switch-client -t "$sess"
-  tmux select-window -t "$pane"
-  tmux select-pane   -t "$pane"
+  "$TASK_TMUX" switch-client -t "$sess"
+  "$TASK_TMUX" select-window -t "$pane"
+  "$TASK_TMUX" select-pane   -t "$pane"
 }
 
 main() {
@@ -207,6 +218,7 @@ main() {
 
 case "${1:-}" in
   --rows)    build_rows ;;
+  --format-row) format_row "${2:-}" ;;
   --toggle)  toggle_filter ;;
   --kill)    kill_target "${2:-}" ;;
   --kill-unnamed) kill_unnamed ;;
