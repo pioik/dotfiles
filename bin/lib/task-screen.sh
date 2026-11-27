@@ -14,6 +14,7 @@ SCREEN_CLEAR_FILTER_KEY='0'
 SCREEN_ESC_DRAIN_TIMEOUT='0.05'
 SCREEN_TAG_CELL_WIDTH=16
 SCREEN_TAG_COLUMNS=2
+SCREEN_TAG_GAP=2
 SCREEN_PRIO_MARK_META='●'
 SCREEN_MARK_CHECK='✓'
 SCREEN_NEEDS_YOU='needs-you'
@@ -90,6 +91,37 @@ screen_filter_key() {
   fi
 }
 
+# screen_known_subset <pairs-array-name> <csv>: the known names of <csv> in
+# canonical order; unknown names and duplicates are dropped.
+screen_known_subset() {
+  local -n pairs="$1"
+  local entry result=''
+  for entry in "${pairs[@]}"; do
+    if screen_csv_has "$2" "${entry%%:*}"; then
+      result+="${result:+,}${entry%%:*}"
+    fi
+  done
+  printf '%s\n' "$result"
+}
+
+# screen_normalize_filter <raw>: a valid "<prios>|<tags>" filter state. Anything
+# but a single line with exactly one "|" becomes the empty filter.
+screen_normalize_filter() {
+  local raw="$1" separators="${1//[^|]/}"
+  if [ "${#separators}" -ne 1 ] || [[ "$raw" == *$'\n'* ]]; then
+    printf '|\n'
+    return 0
+  fi
+  printf '%s|%s\n' "$(screen_known_subset SCREEN_PRIO_KEYS "${raw%%|*}")" \
+    "$(screen_known_subset TASK_TAGS "${raw#*|}")"
+}
+
+# screen_normalize_meta <raw>: a meta state whose prio and tags are all known.
+screen_normalize_meta() {
+  printf '%s|%s\n' "$(screen_known_subset SCREEN_PRIO_KEYS "${1%%|*}")" \
+    "$(screen_known_subset TASK_TAGS "${1#*|}")"
+}
+
 # filter_matches <filter-state> <prio> <tags-csv> <state>: exit 0 when the row
 # passes. Empty groups match everything; needs-you rows always pass.
 filter_matches() {
@@ -129,25 +161,36 @@ screen_render_prios() {
   printf 'prio   %s\n' "$line"
 }
 
-# screen_tag_cell <mode> <tags-csv> <entry>: "[f] feature ✓", padded to the column.
-screen_tag_cell() {
-  local name="${3%%:*}" cell
-  cell="[${3##*:}] $name"
+# screen_tag_label <mode> <tags-csv> <entry>: "[f] feature ✓" (the tick only when selected).
+screen_tag_label() {
+  local name="${3%%:*}" label
+  label="[${3##*:}] $name"
   if screen_csv_has "$2" "$name"; then
-    cell+="$(screen_selected_mark "$1" tag)"
+    label+="$(screen_selected_mark "$1" tag)"
   fi
-  # Pad by character count: printf's %-Ns pads by bytes and breaks on multibyte marks.
-  local padding=$((SCREEN_TAG_CELL_WIDTH - ${#cell}))
-  [ "$padding" -ge 1 ] || padding=1
-  printf '%s%*s' "$cell" "$padding" ''
+  printf '%s' "$label"
 }
 
+# The column is SCREEN_TAG_CELL_WIDTH wide, widening so SCREEN_TAG_GAP spaces
+# always follow the longest label (a selected "refinement").
+screen_tag_column_width() {
+  local width="$SCREEN_TAG_CELL_WIDTH" entry label
+  for entry in "${TASK_TAGS[@]}"; do
+    label="$(screen_tag_label "$1" "$2" "$entry")"
+    [ $((${#label} + SCREEN_TAG_GAP)) -le "$width" ] || width=$((${#label} + SCREEN_TAG_GAP))
+  done
+  printf '%s' "$width"
+}
+
+# Pads by character count: printf's %-Ns pads by bytes and breaks on multibyte marks.
 screen_render_tags() {
-  local mode="$1" tags="${2#*|}" first column line prefix='tags   '
+  local mode="$1" tags="${2#*|}" width first column label line prefix='tags   '
+  width="$(screen_tag_column_width "$mode" "$tags")"
   for ((first = 0; first < ${#TASK_TAGS[@]}; first += SCREEN_TAG_COLUMNS)); do
     line=''
     for ((column = first; column < first + SCREEN_TAG_COLUMNS && column < ${#TASK_TAGS[@]}; column++)); do
-      line+="$(screen_tag_cell "$mode" "$tags" "${TASK_TAGS[column]}")"
+      label="$(screen_tag_label "$mode" "$tags" "${TASK_TAGS[column]}")"
+      line+="$(printf '%s%*s' "$label" $((width - ${#label})) '')"
     done
     printf '%s%s\n' "$prefix" "${line%"${line##*[! ]}"}"
     prefix='       '
@@ -159,7 +202,7 @@ screen_render() {
   local mode="$1" header="$2" state="$3" enter_label="$4" hints
   hints="⏎ $enter_label"
   [ "$mode" != filter ] || hints+="   $SCREEN_CLEAR_FILTER_KEY clear"
-  printf '%s\n\n' "$header"
+  printf '%s\n\n' "${header//[[:cntrl:]]/}"
   screen_render_prios "$mode" "$state"
   printf '\n'
   screen_render_tags "$mode" "$state"

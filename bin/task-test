@@ -1184,7 +1184,52 @@ test_filter_command_reads_and_writes_the_filter_file() {
   assert_equal 'high|qrf' "$("$TASK_BIN" filter --get)" 'esc leaves the filter unchanged'
   printf '0\n' | "$TASK_BIN" filter
   assert_equal '|' "$("$TASK_BIN" filter --get)" '0 then enter clears'
+  assert_equal '' "$(find "$XDG_CACHE_HOME/claude-tasks" -name 'filter.*')" 'no temp files left behind'
   unset XDG_CACHE_HOME
+}
+
+test_filter_file_is_normalized_on_read() {
+  export XDG_CACHE_HOME="$TEST_ROOT/cache"
+  mkdir -p "$XDG_CACHE_HOME/claude-tasks"
+  local file="$XDG_CACHE_HOME/claude-tasks/filter"
+  printf 'high\n' >"$file"
+  assert_equal '|' "$("$TASK_BIN" filter --get)" 'no separator falls back to empty'
+  printf 'high|debug\nlow|ops\n' >"$file"
+  assert_equal '|' "$("$TASK_BIN" filter --get)" 'multi-line falls back to empty'
+  printf 'a|b|c\n' >"$file"
+  assert_equal '|' "$("$TASK_BIN" filter --get)" 'several separators fall back to empty'
+  printf 'urgent,high|bogus,qrf,debug\n' >"$file"
+  assert_equal 'high|debug,qrf' "$("$TASK_BIN" filter --get)" 'unknown names dropped, canonical order'
+  unset XDG_CACHE_HOME
+}
+
+test_meta_drops_unknown_tags_from_the_manifest() {
+  reset_cli_state
+  export SCREEN_TTY="$TEST_ROOT/screen.out"
+  local id
+  id="$(make_adhoc "$TEST_SESSION_ID")"
+  manifest_update "$id" '.tags = ["bogus", "ops"]'
+  printf '\n' | "$TASK_BIN" meta "$id"
+  assert_equal 'low|ops' "$(manifest_get "$id" '[.prio, (.tags | join(","))] | join("|")')" 'unknown tag dropped, rest saved'
+}
+
+test_screen_header_strips_control_characters() {
+  export SCREEN_TTY="$TEST_ROOT/screen.out"
+  : >"$SCREEN_TTY"
+  printf '\n' | screen_run meta $'meta · bad\e[31mtitle\a' 'low|' >/dev/null
+  assert_matches 'meta · bad\[31mtitle' "$(tail -n 11 "$SCREEN_TTY")" 'header keeps text'
+  assert_equal 'no' "$(grep -q $'\a' "$SCREEN_TTY" && echo yes || echo no)" 'bell removed'
+  assert_equal 'no' "$(grep -q $'\e\\[31m' "$SCREEN_TTY" && echo yes || echo no)" 'injected escape sequence removed'
+}
+
+test_selected_refinement_keeps_columns_aligned() {
+  export SCREEN_TTY="$TEST_ROOT/screen.out"
+  : >"$SCREEN_TTY"
+  printf 'e\n' | screen_run meta hdr 'low|' >/dev/null
+  local frame
+  frame="$(tail -n 11 "$SCREEN_TTY")"
+  assert_equal '       [e] refinement ✓  [s] setup' "$(sed -n 8p <<<"$frame")" 'two spaces after the ticked label'
+  assert_equal 'tags   [f] feature       [d] debug' "$(sed -n 5p <<<"$frame")" 'other rows widen to match'
 }
 
 TEST_FUNCTIONS=(
@@ -1266,6 +1311,10 @@ TEST_FUNCTIONS=(
   test_screen_layout
   test_meta_command_clears_ephemeral
   test_filter_command_reads_and_writes_the_filter_file
+  test_filter_file_is_normalized_on_read
+  test_meta_drops_unknown_tags_from_the_manifest
+  test_screen_header_strips_control_characters
+  test_selected_refinement_keeps_columns_aligned
 )
 
 run_suite() {

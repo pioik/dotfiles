@@ -5,6 +5,11 @@
 # reads `task ls --json`.
 set -euo pipefail
 
+if [ "${BASH_VERSINFO[0]}" -lt 4 ] || { [ "${BASH_VERSINFO[0]}" -eq 4 ] && [ "${BASH_VERSINFO[1]}" -lt 3 ]; }; then
+  printf 'task: bash 4.3 or newer is required (this is %s); put a newer bash first in PATH\n' "$BASH_VERSION" >&2
+  exit 1
+fi
+
 LIB_DIR="$(dirname "$(realpath "$0")")/lib"
 for library in "$LIB_DIR"/*.sh; do
   # shellcheck source=/dev/null
@@ -301,7 +306,7 @@ cmd_ls() {
 
 # meta_state_of <id>: the manifest's "<prio>|<tag>,<tag>" screen state.
 meta_state_of() {
-  manifest_query "$1" '"\(.prio // "")|\((.tags // []) | join(","))"'
+  screen_normalize_meta "$(manifest_query "$1" '"\(.prio // "")|\((.tags // []) | join(","))"')"
 }
 
 cmd_meta() {
@@ -322,24 +327,32 @@ filter_state() {
   local file
   file="$(filter_file)"
   if [ -f "$file" ]; then
-    cat "$file"
+    screen_normalize_filter "$(cat "$file")"
   else
     printf '%s\n' "$EMPTY_FILTER"
   fi
 }
 
+# Replaces the filter file atomically so a reader never sees a half-written one.
+write_filter_state() {
+  local file temp
+  file="$(filter_file)"
+  mkdir -p "$(dirname "$file")"
+  temp="$(mktemp "$file.XXXXXX")"
+  printf '%s\n' "$1" >"$temp"
+  mv "$temp" "$file"
+}
+
 cmd_filter() {
   require_arg_count 0 1 "$#"
-  local state file
+  local state
   case "${1:-}" in
     --get) filter_state; return 0 ;;
     '') ;;
     *) usage ;;
   esac
   state="$(screen_run filter 'filter' "$(filter_state)")" || exit 1
-  file="$(filter_file)"
-  mkdir -p "$(dirname "$file")"
-  printf '%s\n' "$state" >"$file"
+  write_filter_state "$state"
 }
 
 # --- rename and internal subcommands ---------------------------------------------
