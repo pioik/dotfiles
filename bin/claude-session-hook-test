@@ -659,6 +659,39 @@ test_clear_with_task_id_still_ends_and_relinks() {
   assert_equal "_end | $SESSION_ID" "$(calls)" 'a task new session still calls _end on /clear'
 }
 
+# A state file for <session-id> in <pane>, like the hook writes for a live claude.
+live_state_file() {
+  "$JQ" -n --arg sid "$1" --arg pane "$2" '{session_id: $sid, pane: $pane, state: "working"}' \
+    >"$CLAUDE_SESSIONS_DIR/$1.json"
+}
+
+test_nested_claude_does_not_take_over_the_task() {
+  reset_state
+  create_task '{"session_id": "task-session"}'
+  live_state_file task-session '%5'
+  TMUX_PANE='%5' CLAUDE_TASK_ID="$TASK_ID" STUB_TASK_ID="$TASK_ID" STUB_CONTEXT="$CONTEXT_TEXT" \
+    start_session '' startup 'nested-session'
+  assert_equal '' "$(task_calls)" 'a claude started inside the task claude links, creates and reads nothing'
+  assert_equal '' "$HOOK_OUTPUT" 'the nested run gets no task context'
+  : >"$CALL_LOG"
+  TMUX_PANE='%6' CLAUDE_TASK_ID="$TASK_ID" STUB_CONTEXT="$CONTEXT_TEXT" start_session '' startup 'other-pane'
+  assert_equal "_link | $TASK_ID | other-pane | $LAUNCH_DIR" "$(task_calls | head -n 1)" \
+    'a startup in another pane (the old claude is elsewhere) still links'
+  : >"$CALL_LOG"
+  TMUX_PANE='%5' CLAUDE_TASK_ID="$TASK_ID" STUB_CONTEXT="$CONTEXT_TEXT" start_session '' clear 'cleared'
+  assert_equal "_link | $TASK_ID | cleared | $LAUNCH_DIR" "$(task_calls | head -n 1)" \
+    '/clear in the same pane still links'
+}
+
+test_startup_links_when_the_task_claude_is_gone() {
+  reset_state
+  create_task '{"session_id": "task-session"}'
+  TMUX_PANE='%5' CLAUDE_TASK_ID="$TASK_ID" STUB_CONTEXT="$CONTEXT_TEXT" start_session '' startup 'fresh'
+  assert_equal "_link | $TASK_ID | fresh | $LAUNCH_DIR" "$(task_calls | head -n 1)" \
+    'a startup without a live task claude links'
+  assert_equal "$CONTEXT_TEXT" "$(output_field .hookSpecificOutput.additionalContext)" 'and gets the context'
+}
+
 run_suite() {
   test_session_title_is_recorded
   test_session_title_on_session_start
@@ -696,6 +729,8 @@ run_suite() {
   test_ephemeral_ad_hoc_task_survives_clear
   test_clear_marker_of_other_pane_is_ignored
   test_clear_with_task_id_still_ends_and_relinks
+  test_nested_claude_does_not_take_over_the_task
+  test_startup_links_when_the_task_claude_is_gone
 }
 
 setup_stubs

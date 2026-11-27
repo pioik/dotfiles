@@ -22,6 +22,8 @@ TASK_CLAUDE="${TASK_CLAUDE:-claude}"
 TASK_TMUX="${TASK_TMUX:-tmux}"
 
 FALLBACK_TITLE_LENGTH=60
+# Session ids that are safe as a state file name.
+STATE_SESSION_ID_PATTERN='^[A-Za-z0-9_-]+$'
 TICKET_PROJECTS=(PLAT CN DATA EX AN PROD)
 FIELD_SEPARATOR=$'\x1f'
 # SessionStart sources for which Claude applies a returned sessionTitle.
@@ -300,9 +302,24 @@ link_started_session() {
   fi
 }
 
+# A claude started from a shell tool of the task's own claude inherits its
+# CLAUDE_TASK_ID and TMUX_PANE. Such a startup finds the task's current
+# session still live (its state file, removed at SessionEnd) in this very
+# pane, and must not take the task over.
+is_nested_task_run() {
+  local current_sid current_state
+  [ -n "${CLAUDE_TASK_ID:-}" ] && [ -n "${TMUX_PANE:-}" ] && [ "$start_source" = startup ] || return 1
+  current_sid="$(manifest_get "$CLAUDE_TASK_ID" '.session_id // empty' 2>/dev/null)" || return 1
+  [[ "$current_sid" =~ $STATE_SESSION_ID_PATTERN ]] && [ "$current_sid" != "$sid" ] || return 1
+  current_state="$STATE_DIR/$current_sid.json"
+  [ -f "$current_state" ] &&
+    [ "$("$JQ" -r '.pane // ""' "$current_state" 2>/dev/null)" = "$TMUX_PANE" ]
+}
+
 on_session_start() {
   load_manifest_lib || return 0
   local id context="" pushed_title="" applying_source
+  if is_nested_task_run; then return 0; fi
   id="$(link_started_session)"
   is_task_id "$id" || return 0
   context="$(run_task _context "$id")" || context=""

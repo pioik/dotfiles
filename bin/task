@@ -509,7 +509,7 @@ cmd_context() {
     | [repo_keys[] as $key | $task.repos[$key]
        | "\($key): main checkout \(.main), worktree \(.worktree // "none")"]
     | "You are working on task \($task.id). Repos: \(join("; "))"' || exit 1
-  printf '%s\n' 'Do not edit files in a main checkout. Before the first edit in a repo, run `task add <repo>` and work in the printed path. Do not run `git worktree add` yourself.'
+  printf '%s\n' 'Do not edit files in a main checkout. Before the first edit in a repo, run `task add <repo>` and work in the printed path. Do not run `git worktree add` yourself. Do not start `claude` from your shell tools; it would not be part of this task.'
 }
 
 main() {
