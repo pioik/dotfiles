@@ -1966,6 +1966,23 @@ swept 3, skipped 1" "$result" 'one line per candidate and a count; exit 0 despit
     'a second sweep still reports the kept task'
 }
 
+test_sweep_processes_its_host_session_last() {
+  reset_cli_state
+  sweep_task t-aaaaaa '["scratch"]'
+  sweep_task t-bbbbbb '["scratch"]'
+  sweep_task t-cccccc '["scratch"]'
+  local result
+  result="$(STUB_PANE_SESSION=t-aaaaaa STUB_SESSIONS='t-aaaaaa t-bbbbbb t-cccccc' run_task sweep)"
+  assert_equal "0
+swept t-bbbbbb
+swept t-cccccc
+swept t-aaaaaa
+swept 3, skipped 0" "$result" 'the task hosting the sweep is swept last'
+  assert_equal "kill-session | -t | =t-bbbbbb
+kill-session | -t | =t-cccccc
+kill-session | -t | =t-aaaaaa" "$(grep '^kill-' "$TMUX_LOG")" 'its session is killed last'
+}
+
 TEST_FUNCTIONS=(
   test_new_id_format
   test_repo_key_strips_trailing_slash
@@ -2090,6 +2107,7 @@ TEST_FUNCTIONS=(
   test_done_glab_cannot_eat_the_remaining_repos
   test_done_keeps_dirty_worktree_without_start_commit
   test_sweep_only_scratch_and_inactive
+  test_sweep_processes_its_host_session_last
 )
 
 run_suite() {

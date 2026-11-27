@@ -324,10 +324,33 @@ sweep_candidates() {
      | .id' <<<"$rows"
 }
 
+# The tmux session this command runs in; nothing outside tmux.
+current_tmux_session() {
+  [ -n "${TMUX:-}" ] || return 0
+  "$TASK_TMUX" display-message -p '#{session_name}' 2>/dev/null || true
+}
+
+# sweep_order <ids>: the ids, one per line, with those whose tmux session
+# hosts this sweep moved last: finishing them kills this very process.
+sweep_order() {
+  local host id session hosted=()
+  host="$(current_tmux_session)"
+  for id in $1; do
+    session="$(manifest_get "$id" '.tmux_session // empty' 2>/dev/null || true)"
+    if [ -n "$host" ] && [ "$session" = "$host" ]; then
+      hosted+=("$id")
+    else
+      printf '%s\n' "$id"
+    fi
+  done
+  [ "${#hosted[@]}" -eq 0 ] || printf '%s\n' "${hosted[@]}"
+}
+
 cmd_sweep() {
   require_arg_count 0 0 "$#"
   local candidates id output swept=0 skipped=0
   candidates="$(sweep_candidates)" || exit 1
+  candidates="$(sweep_order "$candidates")"
   for id in $candidates; do
     if output="$(cmd_done "$id" 2>&1)"; then
       printf 'swept %s\n' "$id"
