@@ -30,6 +30,11 @@ HAIKU_TITLE="Fix the login poll"
 HAIKU_PENDING_TIMEOUT_SECONDS=120
 WAIT_ATTEMPTS=100
 WAIT_INTERVAL_SECONDS=0.05
+# Long enough for a detached Haiku wrapper to finish its writes after claude.
+SETTLE_SECONDS=0.5
+HAIKU_TEST_TIMEOUT_SECONDS=1
+# Outlasts HAIKU_TEST_TIMEOUT_SECONDS, but not the claude stub's gate (5s).
+PAST_HAIKU_TIMEOUT_SECONDS=1.5
 
 STUB_DIR="$TEST_ROOT/stubs"
 # Every stub call (task and claude) is one line here, in call order.
@@ -78,6 +83,7 @@ if [ "\${STUB_TASK_EXIT:-0}" != 0 ]; then
   echo 'junk on stderr' >&2
   exit "\$STUB_TASK_EXIT"
 fi
+if [ "\$1" = _set ] && [ "\${STUB_SET_EXIT:-0}" != 0 ]; then exit "\$STUB_SET_EXIT"; fi
 case "\$1" in
   _id-for-session|_adhoc) [ -z "\${STUB_TASK_ID:-}" ] || printf '%s\n' "\$STUB_TASK_ID" ;;
   _context) printf '%s\n' "\${STUB_CONTEXT:-}" ;;
@@ -89,6 +95,7 @@ STUB
 
 # The claude stub logs its argv (newlines as \n) and the guard variables, waits while
 # CLAUDE_GATE exists, then answers with a messy multi-line title.
+# STUB_CLAUDE_MODE=fail prints an error and exits 1; =empty prints nothing.
 write_claude_stub() {
   cat >"$STUB_DIR/claude" <<'STUB'
 #!/usr/bin/env bash
@@ -96,6 +103,10 @@ args="$*"
 printf 'claude | internal=%s | pane=%s | %s\n' "${CLAUDE_TASK_INTERNAL:-}" \
   "${TMUX_PANE-unset}" "${args//$'\n'/\\n}" >>"$CALL_LOG"
 for _ in $(seq 1 100); do [ -e "$CLAUDE_GATE" ] || break; sleep 0.05; done
+case "${STUB_CLAUDE_MODE:-}" in
+  fail) printf 'Invalid API key · Please run /login\n'; exit 1 ;;
+  empty) exit 0 ;;
+esac
 printf '\n  "Fix the   login poll"  \nsecond line\n'
 STUB
   chmod +x "$STUB_DIR/claude"
@@ -503,6 +514,151 @@ test_tool_events_make_no_task_calls() {
   assert_equal '' "$(calls)" 'tool, notification and stop events make no task call'
 }
 
+# pending_task <title_pending_since-json>: an untitled-by-Haiku task awaiting a title.
+pending_task() {
+  create_task "$("$JQ" -n --argjson since "$1" \
+    '{title: "old", title_source: "haiku-pending", title_pending_since: $since}')"
+}
+
+# Starts a Haiku run for the task with a gated claude stub; the caller releases it.
+start_gated_haiku_run() {
+  reset_state
+  create_task '{}'
+  touch "$CLAUDE_GATE"
+  CLAUDE_TASK_ID="$TASK_ID" submit_prompt 'please fix the login poll'
+  wait_until claude_was_called || true
+}
+
+assert_title_still_pending() {
+  assert_equal 'old|haiku-pending' "$(task_field '"\(.title)|\(.title_source)"')" "$1"
+}
+
+test_failed_haiku_run_stores_no_title() {
+  local mode
+  for mode in fail empty; do
+    reset_state
+    pending_task "$(($(date +%s) - HAIKU_PENDING_TIMEOUT_SECONDS - 1))"
+    STUB_CLAUDE_MODE="$mode" CLAUDE_TASK_ID="$TASK_ID" submit_prompt 'next prompt'
+    wait_until claude_was_called || true
+    sleep "$SETTLE_SECONDS"
+    assert_title_still_pending "a $mode Haiku run leaves the task pending"
+  done
+}
+
+test_haiku_run_is_killed_after_timeout() {
+  CLAUDE_TASK_HAIKU_TIMEOUT_SECONDS="$HAIKU_TEST_TIMEOUT_SECONDS" start_gated_haiku_run
+  sleep "$PAST_HAIKU_TIMEOUT_SECONDS"
+  rm -f "$CLAUDE_GATE"
+  sleep "$SETTLE_SECONDS"
+  assert_equal 'haiku-pending' "$(task_field .title_source)" 'a hung Haiku run is killed, nothing stored'
+}
+
+test_rename_during_haiku_run_wins() {
+  start_gated_haiku_run
+  manifest_update "$TASK_ID" '.title = "Mine" | .title_source = "user"'
+  rm -f "$CLAUDE_GATE"
+  sleep "$SETTLE_SECONDS"
+  assert_equal 'Mine|user' "$(task_field '"\(.title)|\(.title_source)"')" \
+    'a rename during the Haiku run survives it'
+}
+
+test_leading_zero_pending_since_is_decimal() {
+  reset_state
+  create_task '{"title": "old", "title_source": "haiku-pending", "title_pending_since": "089"}'
+  CLAUDE_TASK_ID="$TASK_ID" submit_prompt 'next prompt'
+  assert_equal 0 "$HOOK_STATUS" 'a leading-zero timestamp keeps the hook at exit 0'
+  wait_until haiku_title_landed || true
+  assert_equal "$HAIKU_TITLE" "$(task_field .title)" 'a leading-zero timestamp reads as old'
+}
+
+test_pending_timestamp_written_before_marker() {
+  reset_state
+  create_task '{}'
+  CLAUDE_TASK_ID="$TASK_ID" submit_prompt 'please fix the login poll'
+  local since_line marker_line
+  since_line="$(line_number_of "_set | $TASK_ID | .title_pending_since")"
+  marker_line="$(line_number_of "_set | $TASK_ID | .title_source | \"haiku-pending\"")"
+  assert_equal 'yes' "$([ -n "$since_line" ] && [ -n "$marker_line" ] &&
+    [ "$since_line" -lt "$marker_line" ] && echo yes || echo no)" \
+    'title_pending_since is written before haiku-pending'
+  wait_until haiku_title_landed || true
+}
+
+test_failed_write_stops_further_writes() {
+  reset_state
+  create_task '{}'
+  STUB_SET_EXIT=1 CLAUDE_TASK_ID="$TASK_ID" submit_prompt 'work on PLAT-7' 'Fix poll'
+  assert_equal 1 "$(calls | grep -c '^_set')" 'only one _set is tried after a failure'
+  : >"$CALL_LOG"
+  STUB_SET_EXIT=1 CLAUDE_TASK_ID="$TASK_ID" submit_prompt 'work on PLAT-7'
+  assert_equal 1 "$(calls | grep -c '^_set')" 'a failed write stops the Haiku start too'
+  assert_equal 0 "$(claude_calls | wc -l | tr -d ' ')" 'no Haiku run after a failed write'
+}
+
+# end_session <reason> [<session-id>]
+end_session() {
+  run_hook "$("$JQ" -n --arg sid "${2:-$SESSION_ID}" --arg reason "$1" \
+    '{hook_event_name: "SessionEnd", session_id: $sid, reason: $reason}')"
+}
+
+only_task_id() {
+  manifest_ids
+}
+
+# Runs an ad hoc session through /clear with the real task CLI: start, an
+# optional rename, SessionEnd(clear), SessionStart(clear) with a new id.
+clear_ad_hoc_session() {
+  local rename="$1" id
+  reset_state
+  export TMUX_PANE='%7'
+  TASK_BIN="$SCRIPT_DIR/task" start_session
+  id="$(only_task_id)"
+  if [ -n "$rename" ]; then "$SCRIPT_DIR/task" rename "$id" "$rename" >/dev/null; fi
+  TASK_BIN="$SCRIPT_DIR/task" end_session clear
+  TASK_BIN="$SCRIPT_DIR/task" start_session '' clear 'after-clear'
+  unset TMUX_PANE
+  CLEARED_TASK_ID="$id"
+}
+
+assert_task_survived_clear() {
+  local id="$CLEARED_TASK_ID" label="$1"
+  assert_equal "$id" "$(only_task_id)" "$label: same task, no second one"
+  assert_equal "after-clear|$SESSION_ID" \
+    "$(manifest_get "$id" '"\(.session_id)|\(.previous_session_ids | join(","))"')" \
+    "$label: linked to the new session, old one kept"
+  assert_equal 'absent' "$([ -e "$CLAUDE_SESSIONS_DIR/pane-7.task" ] && echo present || echo absent)" \
+    "$label: hand-over marker consumed"
+}
+
+test_renamed_ad_hoc_task_survives_clear() {
+  clear_ad_hoc_session 'My own title'
+  assert_task_survived_clear 'renamed'
+  assert_equal 'My own title|user' "$(manifest_get "$CLEARED_TASK_ID" '"\(.title)|\(.title_source)"')" \
+    'renamed: title kept'
+}
+
+test_ephemeral_ad_hoc_task_survives_clear() {
+  clear_ad_hoc_session ''
+  assert_task_survived_clear 'ephemeral'
+  assert_equal 'true' "$(manifest_get "$CLEARED_TASK_ID" .ephemeral)" 'ephemeral: still ephemeral'
+}
+
+test_clear_marker_of_other_pane_is_ignored() {
+  reset_state
+  printf 't-bbbbbb\n' >"$CLAUDE_SESSIONS_DIR/pane-99.task"
+  printf 'not-an-id\n' >"$CLAUDE_SESSIONS_DIR/pane-7.task"
+  TMUX_PANE='%7' STUB_TASK_ID="$TASK_ID" start_session '' clear
+  assert_equal "_adhoc | $SESSION_ID | $LAUNCH_DIR | $TMUX_SESSION_NAME" "$(task_calls | head -n 1)" \
+    'another pane or an invalid marker gives a new ad hoc task'
+  assert_equal '' "$(calls | grep '^_link' || true)" 'no foreign task is linked'
+}
+
+test_clear_with_task_id_still_ends_and_relinks() {
+  reset_state
+  TMUX_PANE='%7' CLAUDE_TASK_ID="$TASK_ID" STUB_TASK_ID="$TASK_ID" end_session clear
+  assert_equal "_end | $SESSION_ID" "$(calls)" 'a task new session still calls _end on /clear'
+}
+
 run_suite() {
   test_session_title_is_recorded
   test_session_title_on_session_start
@@ -530,6 +686,16 @@ run_suite() {
   test_sessionend_calls_end_after_removing_state
   test_task_failure_never_breaks_hook
   test_tool_events_make_no_task_calls
+  test_failed_haiku_run_stores_no_title
+  test_haiku_run_is_killed_after_timeout
+  test_rename_during_haiku_run_wins
+  test_leading_zero_pending_since_is_decimal
+  test_pending_timestamp_written_before_marker
+  test_failed_write_stops_further_writes
+  test_renamed_ad_hoc_task_survives_clear
+  test_ephemeral_ad_hoc_task_survives_clear
+  test_clear_marker_of_other_pane_is_ignored
+  test_clear_with_task_id_still_ends_and_relinks
 }
 
 setup_stubs

@@ -28,6 +28,8 @@ FIELD_SEPARATOR=$'\x1f'
 SESSION_TITLE_SOURCES=(startup resume fork)
 HAIKU_MODEL='claude-haiku-5-5'
 HAIKU_PENDING_TIMEOUT_SECONDS=120
+# Watchdog for the claude run, so hung runs cannot pile up. Overridable for tests.
+HAIKU_TIMEOUT_SECONDS="${CLAUDE_TASK_HAIKU_TIMEOUT_SECONDS:-60}"
 # Caps the request passed to Haiku on the command line (pasted logs can be huge).
 HAIKU_REQUEST_MAX_CHARS=2000
 TITLE_PROMPT_PREFIX=$'Reply with only a title of at most 6 words for a coding session that starts with this request:\n\n'
@@ -38,12 +40,16 @@ HAIKU_TITLE_FILTER='
   [splits("\n") | tidy | ltrimstr("\"") | rtrimstr("\"") | tidy | select(. != "")]
   | (.[0] // "") | .[0:$max] | rtrimstr(" ")'
 # Runs detached: asks Haiku for a title and stores it, unless the title stopped
-# being pending meanwhile (a /rename or a session_title won).
-# Args: <manifest-lib> <task-bin> <claude-bin> <model> <id> <title-prompt> <filter> <max>
+# being pending meanwhile (a /rename or a session_title won). A failed, empty
+# or timed-out run (perl's alarm kills it) stores nothing, so the task stays
+# haiku-pending and the next prompt after the pending timeout retries.
+# Args: <manifest-lib> <task-bin> <claude-bin> <model> <id> <title-prompt> <filter> <max> <timeout>
 read -r -d '' HAIKU_TITLE_SCRIPT <<'SCRIPT' || true
+set -o pipefail
 source "$1"
-title_json="$("$3" -p --model "$4" "$6" | "$JQ" -Rsc --argjson max "$8" "$7")" || exit 0
-[ "$title_json" != '""' ] || exit 0
+answer="$(perl -e 'alarm shift; exec @ARGV or exit 127' "$9" "$3" -p --model "$4" "$6")" || exit 0
+title_json="$(printf '%s' "$answer" | "$JQ" -Rsc --argjson max "$8" "$7")" || exit 0
+[ -n "$title_json" ] && [ "$title_json" != '""' ] || exit 0
 [ "$(manifest_get "$5" '.title_source // ""')" = haiku-pending ] || exit 0
 "$2" _set "$5" .title "$title_json" && "$2" _set "$5" .title_source '"haiku"'
 SCRIPT
@@ -75,12 +81,13 @@ extract_ticket() {
   return 0
 }
 
-# Sets event, sid, start_source, cwd and session_title from the hook input in
-# one jq call; the unit separator keeps empty fields and newlines.
+# Sets event, sid, start_source (SessionStart), end_reason (SessionEnd), cwd and
+# session_title from the hook input in one jq call; the unit separator keeps
+# empty fields and newlines.
 read_input_fields() {
-  IFS="$FIELD_SEPARATOR" read -r -d '' event sid start_source cwd session_title < <(
+  IFS="$FIELD_SEPARATOR" read -r -d '' event sid start_source end_reason cwd session_title < <(
     printf '%s' "$input" | "$JQ" -j '[(.hook_event_name // ""), (.session_id // ""),
-      (.source // ""), (.cwd // ""), (.session_title // "")] | join("\u001f")'
+      (.source // ""), (.reason // ""), (.cwd // ""), (.session_title // "")] | join("\u001f")'
   ) || true
 }
 
@@ -214,8 +221,13 @@ read_task_fields() {
   IFS="$FIELD_SEPARATOR" read -r -d '' task_title task_title_source task_ticket \
     task_pending_since <<<"$fields" || true
   task_pending_since="${task_pending_since%$'\n'}"
-  # Arithmetic on anything else would abort the hook.
-  [[ "$task_pending_since" =~ ^[0-9]+$ ]] || task_pending_since=0
+  # Arithmetic on anything else would abort the hook; 10# keeps a leading
+  # zero from being read as octal.
+  if [[ "$task_pending_since" =~ ^[0-9]+$ ]]; then
+    task_pending_since=$((10#$task_pending_since))
+  else
+    task_pending_since=0
+  fi
 }
 
 # Prints the first line of stdin (a task id), without spawning head.
@@ -225,8 +237,14 @@ first_line() {
   printf '%s' "$line"
 }
 
+# After the first failed write (e.g. lock contention) every later one in this
+# invocation is skipped, so a busy manifest costs at most one lock wait.
+task_write_failed=false
 set_task_field() {
-  run_task _set "$1" "$2" "$3" >/dev/null
+  [ "$task_write_failed" = false ] || return 1
+  run_task _set "$1" "$2" "$3" >/dev/null && return 0
+  task_write_failed=true
+  return 1
 }
 
 # Prints the manifest's user title when Claude does not show it yet.
@@ -245,13 +263,42 @@ emit_hook_output() {
       + (if $title != "" then {sessionTitle: $title} else {} end))}'
 }
 
-# Links (task new) or creates (ad hoc, tmux only) the session's task. Prints its id.
+# The pane's hand-over file across /clear: SessionEnd(clear) stores the task id
+# of a session started without CLAUDE_TASK_ID, the next SessionStart(clear) in
+# the same pane links that task instead of creating a new ad hoc one.
+cleared_task_marker() {
+  printf '%s/pane-%s.task' "$STATE_DIR" "${TMUX_PANE#%}"
+}
+
+# Prints the task id handed over by /clear in this pane (consuming it), or nothing.
+take_cleared_task_id() {
+  [ "$start_source" = clear ] || return 0
+  local marker id=""
+  marker="$(cleared_task_marker)"
+  [ -f "$marker" ] || return 0
+  IFS= read -r id <"$marker" || true
+  rm -f "$marker"
+  printf '%s' "$id"
+}
+
+link_task() {
+  run_task _link "$1" "$sid" "$(launch_dir)" >/dev/null || true
+  printf '%s' "$1"
+}
+
+# Links (task new, or a task handed over by /clear) or creates (ad hoc, tmux
+# only) the session's task. Prints its id.
 link_started_session() {
+  local cleared_id
   if [ -n "${CLAUDE_TASK_ID:-}" ]; then
-    run_task _link "$CLAUDE_TASK_ID" "$sid" "$(launch_dir)" >/dev/null || true
-    printf '%s' "$CLAUDE_TASK_ID"
+    link_task "$CLAUDE_TASK_ID"
   elif [ -n "${TMUX_PANE:-}" ]; then
-    run_task _adhoc "$sid" "$(launch_dir)" "$(tmux_session_name)" | first_line || true
+    cleared_id="$(take_cleared_task_id)"
+    if is_task_id "$cleared_id"; then
+      link_task "$cleared_id"
+    else
+      run_task _adhoc "$sid" "$(launch_dir)" "$(tmux_session_name)" | first_line || true
+    fi
   fi
 }
 
@@ -309,15 +356,17 @@ spawn_haiku_title() {
   local title_prompt="$TITLE_PROMPT_PREFIX${prompt:0:$HAIKU_REQUEST_MAX_CHARS}"
   env -u TMUX_PANE CLAUDE_TASK_INTERNAL=1 nohup bash -c "$HAIKU_TITLE_SCRIPT" haiku-title \
     "$MANIFEST_LIB" "$TASK_BIN" "$TASK_CLAUDE" "$HAIKU_MODEL" "$1" "$title_prompt" \
-    "$HAIKU_TITLE_FILTER" "$FALLBACK_TITLE_LENGTH" </dev/null >/dev/null 2>&1 &
+    "$HAIKU_TITLE_FILTER" "$FALLBACK_TITLE_LENGTH" "$HAIKU_TIMEOUT_SECONDS" \
+    </dev/null >/dev/null 2>&1 &
 }
 
 # The pending marker comes first and gates the spawn, so later prompts (and a
-# failed marker write) never start a second run.
+# failed marker write) never start a second run. Its timestamp is written
+# before it, so a marker never exists without one (that would count as stale).
 start_haiku_title() {
   local id="$1"
+  set_task_field "$id" .title_pending_since "$(epoch_now)" || return 0
   set_task_field "$id" .title_source '"haiku-pending"' || return 0
-  set_task_field "$id" .title_pending_since "$(epoch_now)" || true
   spawn_haiku_title "$id"
 }
 
@@ -338,8 +387,27 @@ on_prompt_submit() {
   emit_hook_output UserPromptSubmit "" "$pushed_title"
 }
 
+# Stores the session's task id for the SessionStart that follows /clear in this
+# pane. Fails when there is no task to hand over.
+hand_over_cleared_task() {
+  load_manifest_lib || return 1
+  local marker id
+  marker="$(cleared_task_marker)"
+  # A leftover from an earlier /clear must never be linked instead.
+  rm -f "$marker"
+  id="$(run_task _id-for-session "$sid" | first_line)" || true
+  is_task_id "$id" || return 1
+  printf '%s\n' "$id" 2>/dev/null >"$marker"
+}
+
+# /clear in a pane without CLAUDE_TASK_ID keeps the task (renamed or still
+# ephemeral) for the new session instead of ending it.
 on_session_end() {
   rm -f "$file"
+  if [ "$end_reason" = clear ] && [ -n "${TMUX_PANE:-}" ] && [ -z "${CLAUDE_TASK_ID:-}" ] &&
+    hand_over_cleared_task; then
+    return 0
+  fi
   run_task _end "$sid" >/dev/null || true
 }
 
