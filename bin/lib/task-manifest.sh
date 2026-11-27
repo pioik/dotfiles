@@ -255,16 +255,21 @@ manifest_ids() {
   done
 }
 
+# Prints the id of the first active manifest linked to <session-id>, or
+# nothing; one jq run over all of them.
 manifest_find_by_session() {
   manifest_require_args 'manifest_find_by_session <session-id>' 1 "$#" || return 1
-  local id
+  local files=() id match
   for id in $(manifest_ids); do
-    if [ "$(manifest_get "$id" '.session_id // empty' 2>/dev/null)" = "$1" ]; then
-      printf '%s\n' "$id"
-      return 0
-    fi
+    files+=("$(manifest_path "$id")")
   done
-  return 0
+  [ "${#files[@]}" -gt 0 ] || return 0
+  match="$("$JQ" -rn --arg sid "$1" \
+    'first(inputs | select(.session_id == $sid) | input_filename) // empty' "${files[@]}" 2>/dev/null)" ||
+    return 0
+  [ -n "$match" ] || return 0
+  match="${match##*/}"
+  printf '%s\n' "${match%.json}"
 }
 
 manifest_all_json() {

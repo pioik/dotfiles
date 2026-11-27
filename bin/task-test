@@ -325,6 +325,17 @@ test_find_by_session() {
   manifest_link_session t-bbbbbb s9 /x/b
   assert_equal 't-bbbbbb' "$(manifest_find_by_session s9)" 'finds owner'
   assert_equal '' "$(manifest_find_by_session nope)" 'unknown session prints nothing'
+  local counting_jq="$TEST_ROOT/stubs/jq-counting" runs="$TEST_ROOT/jq-runs.log"
+  mkdir -p "${counting_jq%/*}"
+  printf '#!/usr/bin/env bash\necho run >>"%s"\nexec "%s" "$@"\n' "$runs" "$JQ" >"$counting_jq"
+  chmod +x "$counting_jq"
+  : >"$runs"
+  manifest_create t-cccccc /x/c
+  assert_equal 't-bbbbbb' "$(JQ="$counting_jq" manifest_find_by_session s9)" 'finds owner among three'
+  assert_equal '1' "$(grep -c . "$runs")" 'one jq run whatever the manifest count'
+  reset_state
+  assert_equal '0|' "$(status=0; out="$(manifest_find_by_session s9)" || status=$?; printf '%s|%s' "$status" "$out")" \
+    'no manifests: nothing, status 0'
 }
 
 test_all_json_lists_active_only() {
