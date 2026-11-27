@@ -1,0 +1,233 @@
+#!/usr/bin/env bash
+# task-test: exercises bin/lib/task-manifest.sh against a throwaway manifest
+# directory, so the suite never touches real task state and needs no tmux.
+#
+# To add tests: write a test_* function, then append it to TEST_FUNCTIONS.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+TEST_ROOT="$(mktemp -d)"
+trap 'rm -rf "$TEST_ROOT"' EXIT
+
+# shellcheck source=lib/task-manifest.sh
+source "$SCRIPT_DIR/lib/task-manifest.sh"
+
+CONCURRENT_WRITERS=20
+STALE_LOCK_AGE_SECONDS=60
+TOUCH_STAMP_FORMAT='+%Y%m%d%H%M.%S'
+
+failures=0
+checks=0
+
+assert_equal() {
+  local expected="$1" actual="$2" label="$3"
+  checks=$((checks + 1))
+  if [ "$expected" = "$actual" ]; then
+    printf '  ok   %s\n' "$label"
+  else
+    printf '  FAIL %s\n         expected: %s\n         actual:   %s\n' \
+      "$label" "$expected" "$actual"
+    failures=$((failures + 1))
+  fi
+}
+
+assert_matches() {
+  local pattern="$1" actual="$2" label="$3"
+  checks=$((checks + 1))
+  if [[ "$actual" =~ $pattern ]]; then
+    printf '  ok   %s\n' "$label"
+  else
+    printf '  FAIL %s\n         pattern: %s\n         actual:  %s\n' \
+      "$label" "$pattern" "$actual"
+    failures=$((failures + 1))
+  fi
+}
+
+reset_state() {
+  export CLAUDE_TASKS_DIR="$TEST_ROOT/tasks"
+  rm -rf "$CLAUDE_TASKS_DIR"
+  mkdir -p "$CLAUDE_TASKS_DIR"
+}
+
+# Prints the mtime of a path as a touch -t stamp, offset into the past.
+past_stamp() {
+  local seconds_ago="$1"
+  if date -v-"${seconds_ago}"S "$TOUCH_STAMP_FORMAT" 2>/dev/null; then
+    return 0
+  fi
+  date -d "-${seconds_ago} seconds" "$TOUCH_STAMP_FORMAT"
+}
+
+test_new_id_format() {
+  reset_state
+  assert_matches '^t-[0-9a-f]{6}$' "$(manifest_new_id)" 'new id has t-xxxxxx form'
+}
+
+test_repo_key_strips_trailing_slash() {
+  assert_equal 'api-server' "$(repo_key /a/b/api-server/)" 'trailing slash stripped'
+  assert_equal 'api-server' "$(repo_key /a/b/api-server)" 'plain path keeps basename'
+}
+
+test_create_writes_defaults() {
+  reset_state
+  manifest_create t-aaaaaa /x/api-server/ /x/frontend
+  local file="$CLAUDE_TASKS_DIR/t-aaaaaa.json"
+  assert_equal 'medium' "$(manifest_get t-aaaaaa .prio)" 'prio default'
+  assert_equal '[]' "$(manifest_get t-aaaaaa '.tags | tojson')" 'tags default'
+  assert_equal 'true' "$(manifest_get t-aaaaaa .owns_tmux_session)" 'owns_tmux_session default'
+  assert_equal 'false' "$(manifest_get t-aaaaaa .ephemeral)" 'ephemeral default'
+  assert_equal 'false' "$(manifest_get t-aaaaaa .parked)" 'parked default'
+  assert_equal '[]' "$(manifest_get t-aaaaaa '.previous_session_ids | tojson')" 'previous_session_ids default'
+  assert_equal 'api-server' "$(manifest_get t-aaaaaa .primary)" 'primary is first repo'
+  assert_equal '/x/api-server' "$(manifest_get t-aaaaaa '.repos["api-server"].main')" 'main without trailing slash'
+  assert_equal 'null' "$(manifest_get t-aaaaaa '.repos["api-server"].worktree')" 'worktree null'
+  assert_equal '/x/frontend' "$(manifest_get t-aaaaaa '.repos.frontend.main')" 'second repo present'
+  assert_equal 't-aaaaaa' "$(manifest_get t-aaaaaa .tmux_session)" 'tmux_session is id'
+  assert_matches '^[0-9]+$' "$(manifest_get t-aaaaaa .created_at)" 'created_at is epoch'
+  assert_equal 'false' "$(manifest_get t-aaaaaa 'has("session_id") or has("title") or has("ticket") or has("launch_dir")')" \
+    'unset fields absent'
+  [ -f "$file" ]
+}
+
+test_set_and_get_roundtrip() {
+  reset_state
+  manifest_create t-aaaaaa /x/api-server
+  manifest_set t-aaaaaa .prio '"high"'
+  assert_equal 'high' "$(manifest_get t-aaaaaa .prio)" 'string set'
+  manifest_set t-aaaaaa '.repos["api-server"].worktree' '"/w/api"'
+  assert_equal '/w/api' "$(manifest_get t-aaaaaa '.repos["api-server"].worktree')" 'nested path set'
+  manifest_set t-aaaaaa .parked true
+  assert_equal 'true' "$(manifest_get t-aaaaaa .parked)" 'boolean set'
+  manifest_set t-aaaaaa .parked null
+  assert_equal 'null' "$(manifest_get t-aaaaaa .parked)" 'null set'
+  local status=0
+  manifest_set t-aaaaaa 'prio' '"x"' 2>/dev/null || status=$?
+  assert_equal '1' "$status" 'path without leading dot rejected'
+  status=0
+  manifest_get t-missing .prio 2>/dev/null || status=$?
+  assert_equal '1' "$status" 'missing manifest fails'
+}
+
+test_set_is_atomic_under_concurrent_writes() {
+  reset_state
+  manifest_create t-aaaaaa /x/api-server
+  local index
+  for index in $(seq 1 "$CONCURRENT_WRITERS"); do
+    manifest_set t-aaaaaa ".k$index" "$index" &
+  done
+  wait
+  assert_equal "$((CONCURRENT_WRITERS + 0))" \
+    "$(manifest_get t-aaaaaa '[keys[] | select(test("^k[0-9]+$"))] | length')" \
+    'all concurrent writes present'
+}
+
+test_stale_lock_is_broken() {
+  reset_state
+  manifest_create t-aaaaaa /x/api-server
+  mkdir "$CLAUDE_TASKS_DIR/.lock.t-aaaaaa"
+  touch -t "$(past_stamp "$STALE_LOCK_AGE_SECONDS")" "$CLAUDE_TASKS_DIR/.lock.t-aaaaaa"
+  local status=0
+  manifest_set t-aaaaaa .prio '"low"' || status=$?
+  assert_equal '0' "$status" 'set succeeds over stale lock'
+  assert_equal 'low' "$(manifest_get t-aaaaaa .prio)" 'value written'
+  [ ! -d "$CLAUDE_TASKS_DIR/.lock.t-aaaaaa" ]
+}
+
+test_lock_timeout_fails_loudly() {
+  reset_state
+  manifest_create t-aaaaaa /x/api-server
+  mkdir "$CLAUDE_TASKS_DIR/.lock.t-aaaaaa"
+  local status=0 message
+  message="$(manifest_set t-aaaaaa .prio '"low"' 2>&1)" || status=$?
+  assert_equal '1' "$status" 'non-zero on lock timeout'
+  assert_matches 'manifest t-aaaaaa is locked \(.*\.lock\.t-aaaaaa\)' "$message" 'message names the lock'
+  assert_equal 'medium' "$(manifest_get t-aaaaaa .prio)" 'manifest unchanged'
+  assert_equal '1' "$([ -d "$CLAUDE_TASKS_DIR/.lock.t-aaaaaa" ] && echo 1 || echo 0)" \
+    'foreign lock left alone'
+}
+
+test_add_repo_is_idempotent() {
+  reset_state
+  manifest_create t-aaaaaa /x/api-server
+  manifest_add_repo t-aaaaaa /x/frontend/
+  manifest_set t-aaaaaa .repos.frontend.worktree '"/w/f"'
+  manifest_add_repo t-aaaaaa /x/frontend
+  assert_equal '2' "$(manifest_get t-aaaaaa '.repos | length')" 'two repos'
+  assert_equal '/x/frontend' "$(manifest_get t-aaaaaa .repos.frontend.main)" 'main recorded'
+  assert_equal '/w/f' "$(manifest_get t-aaaaaa .repos.frontend.worktree)" 'existing entry untouched'
+}
+
+test_link_session_moves_old_id_to_previous() {
+  reset_state
+  manifest_create t-aaaaaa /x/api-server
+  manifest_link_session t-aaaaaa s1 /x/api-server
+  manifest_link_session t-aaaaaa s2 /x/api-server
+  assert_equal 's2' "$(manifest_get t-aaaaaa .session_id)" 'current session'
+  assert_equal '["s1"]' "$(manifest_get t-aaaaaa '.previous_session_ids | tojson')" 'old moved to previous'
+  manifest_link_session t-aaaaaa s2 /x/api-server
+  assert_equal '["s1"]' "$(manifest_get t-aaaaaa '.previous_session_ids | tojson')" 'relinking does not duplicate'
+}
+
+test_link_keeps_first_launch_dir() {
+  reset_state
+  manifest_create t-aaaaaa /x/api-server
+  manifest_link_session t-aaaaaa s1 /first
+  manifest_link_session t-aaaaaa s2 /second
+  assert_equal '/first' "$(manifest_get t-aaaaaa .launch_dir)" 'launch_dir kept'
+}
+
+test_archive_moves_file() {
+  reset_state
+  manifest_create t-aaaaaa /x/api-server
+  manifest_archive t-aaaaaa
+  [ ! -f "$CLAUDE_TASKS_DIR/t-aaaaaa.json" ]
+  assert_equal '1' "$([ -f "$CLAUDE_TASKS_DIR/archive/t-aaaaaa.json" ] && echo 1 || echo 0)" \
+    'file moved into archive'
+}
+
+test_find_by_session() {
+  reset_state
+  manifest_create t-aaaaaa /x/a
+  manifest_create t-bbbbbb /x/b
+  manifest_link_session t-bbbbbb s9 /x/b
+  assert_equal 't-bbbbbb' "$(manifest_find_by_session s9)" 'finds owner'
+  assert_equal '' "$(manifest_find_by_session nope)" 'unknown session prints nothing'
+}
+
+test_all_json_lists_active_only() {
+  reset_state
+  assert_equal '[]' "$(manifest_all_json | "$JQ" -c .)" 'empty dir gives empty array'
+  manifest_create t-aaaaaa /x/a
+  manifest_create t-bbbbbb /x/b
+  manifest_archive t-bbbbbb
+  assert_equal '["t-aaaaaa"]' "$(manifest_all_json | "$JQ" -c '[.[].id]')" 'archived excluded'
+  assert_equal 't-aaaaaa' "$(manifest_ids)" 'ids lists active only'
+}
+
+TEST_FUNCTIONS=(
+  test_new_id_format
+  test_repo_key_strips_trailing_slash
+  test_create_writes_defaults
+  test_set_and_get_roundtrip
+  test_set_is_atomic_under_concurrent_writes
+  test_stale_lock_is_broken
+  test_lock_timeout_fails_loudly
+  test_add_repo_is_idempotent
+  test_link_session_moves_old_id_to_previous
+  test_link_keeps_first_launch_dir
+  test_archive_moves_file
+  test_find_by_session
+  test_all_json_lists_active_only
+)
+
+run_suite() {
+  local test_function
+  for test_function in "${TEST_FUNCTIONS[@]}"; do
+    printf '%s\n' "$test_function"
+    "$test_function"
+  done
+}
+
+run_suite
+printf '\n%d checks, %d failures\n' "$checks" "$failures"
+[ "$failures" -eq 0 ]
