@@ -907,6 +907,48 @@ test_add_from_linked_worktree_uses_main_checkout_key() {
     "$(manifest_get "$adhoc" '[.primary, .repos["api-server"].main] | join("|")')" '_adhoc resolves to the main checkout'
 }
 
+test_add_prefers_repo_key_over_same_named_dir() {
+  reset_cli_state
+  local frontend="$TEST_ROOT/git/$SECOND_REPO_KEY" output
+  git clone -q "$FIXTURE_ORIGIN" "$frontend" 2>/dev/null
+  frontend="$(git -C "$frontend" rev-parse --show-toplevel)"
+  manifest_create t-aaaaaa "$FIXTURE_TOPLEVEL" "$frontend"
+  mkdir "$FIXTURE_MAIN/$SECOND_REPO_KEY"
+  output="$(cd "$FIXTURE_MAIN" && CLAUDE_TASK_ID=t-aaaaaa "$TASK_BIN" add "$SECOND_REPO_KEY")"
+  assert_equal "$CLAUDE_WORKTREES_ROOT/$SECOND_REPO_KEY-t-aaaaaa" "$output" \
+    'an existing key wins over a same-named subdir of the cwd'
+  assert_equal 'null' "$(manifest_get t-aaaaaa '.repos["api-server"].worktree')" 'cwd repo not leased'
+  output="$(cd "$FIXTURE_MAIN" && CLAUDE_TASK_ID=t-aaaaaa "$TASK_BIN" add "./$SECOND_REPO_KEY")"
+  assert_equal "$CLAUDE_WORKTREES_ROOT/api-server-t-aaaaaa" "$output" 'an argument with a slash is a directory'
+}
+
+# A jq wrapper that, before every jq run, logs {ephemeral, session_id} of
+# each active manifest to $SNAPSHOT_LOG: every state between two writes.
+write_snapshot_jq_stub() {
+  SNAPSHOT_JQ="$TEST_ROOT/stubs/jq-snapshot"
+  export SNAPSHOT_LOG="$TEST_ROOT/snapshots.log"
+  : >"$SNAPSHOT_LOG"
+  cat >"$SNAPSHOT_JQ" <<STUB
+#!/usr/bin/env bash
+for manifest in "\$CLAUDE_TASKS_DIR"/t-*.json; do
+  [ -f "\$manifest" ] && "$JQ" -c '{ephemeral, session_id}' "\$manifest" >>"\$SNAPSHOT_LOG"
+done
+exec "$JQ" "\$@"
+STUB
+  chmod +x "$SNAPSHOT_JQ"
+}
+
+test_adhoc_manifest_is_never_ephemeral_without_session() {
+  reset_cli_state
+  write_snapshot_jq_stub
+  local id
+  id="$(JQ="$SNAPSHOT_JQ" "$TASK_BIN" _adhoc "$TEST_SESSION_ID" "$FIXTURE_MAIN" work)"
+  assert_equal '0' "$(grep -c '"ephemeral":true,"session_id":null' "$SNAPSHOT_LOG" || true)" \
+    'no ephemeral manifest without a session was ever visible'
+  assert_equal "true|$TEST_SESSION_ID" "$(manifest_get "$id" '"\(.ephemeral)|\(.session_id)"')" \
+    'final manifest is ephemeral and linked'
+}
+
 test_ls_merges_live_state() {
   reset_cli_state
   make_second_repo
@@ -1086,6 +1128,8 @@ TEST_FUNCTIONS=(
   test_add_from_hand_started_claude_in_task_session
   test_add_is_idempotent_for_leased_repo
   test_add_from_linked_worktree_uses_main_checkout_key
+  test_add_prefers_repo_key_over_same_named_dir
+  test_adhoc_manifest_is_never_ephemeral_without_session
   test_ls_merges_live_state
   test_ls_marks_parked_and_paneless_dormant
   test_ls_includes_unregistered_live_sessions

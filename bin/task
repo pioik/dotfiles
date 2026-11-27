@@ -267,10 +267,21 @@ cmd_add() {
   require_arg_count 1 1 "$#"
   local id key="$1"
   id="$(resolve_current_task)" || exit 1
-  if [ -d "$1" ]; then
+  if argument_is_repo_dir "$id" "$1"; then
     key="$(add_repo_dir "$id" "$1")" || exit 1
   fi
   ensure_worktree "$id" "$key" || exit 1
+}
+
+# An argument with a slash is a directory; otherwise an existing repo key of
+# the task wins, so a same-named subdir of the cwd cannot hijack it.
+argument_is_repo_dir() {
+  local id="$1" argument="$2"
+  case "$argument" in
+    */*) return 0 ;;
+  esac
+  [ -n "$(manifest_query "$id" '.repos[$key] // empty' --arg key "$argument")" ] && return 1
+  [ -d "$argument" ]
 }
 
 cmd_ls() {
@@ -294,6 +305,12 @@ cmd_rename() {
 # _adhoc <session-id> <cwd> <tmux-session>: an ephemeral manifest for a
 # Claude started outside `task new`. Prints the id (the existing one if the
 # session is already linked).
+adhoc_fields() {
+  "$JQ" -cn --arg prio "$ADHOC_PRIO" --arg session_id "$1" --arg launch_dir "$2" --arg tmux_session "$3" \
+    '{prio: $prio, ephemeral: true, owns_tmux_session: false, tmux_session: $tmux_session,
+      session_id: $session_id, launch_dir: $launch_dir}'
+}
+
 cmd_adhoc() {
   require_arg_count 3 3 "$#"
   local session_id="$1" cwd="$2" tmux_session="$3" id main
@@ -302,10 +319,10 @@ cmd_adhoc() {
   if [ -z "$id" ]; then
     main="$(main_checkout_of "$cwd")" || main="$cwd"
     id="$(manifest_new_id)"
-    manifest_create "$id" "$main" || exit 1
-    manifest_update "$id" '.prio = $prio | .ephemeral = true | .owns_tmux_session = false
-      | .tmux_session = $tmux_session' --arg prio "$ADHOC_PRIO" --arg tmux_session "$tmux_session" || exit 1
-    manifest_link_session "$id" "$session_id" "$cwd" || exit 1
+    # One write: `task ls` archives an ephemeral manifest it cannot link to a
+    # live session, so it must never be visible without its session_id.
+    manifest_create_with_fields "$id" "$(adhoc_fields "$session_id" "$cwd" "$tmux_session")" "$main" ||
+      exit 1
   fi
   printf '%s\n' "$id"
 }
