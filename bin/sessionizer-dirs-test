@@ -50,7 +50,7 @@ lists_no_git_dir() {
 }
 
 build_fixture() {
-  mkdir -p "$TEST_ROOT/a/x/y" "$TEST_ROOT/a/x/.git" \
+  mkdir -p "$TEST_ROOT/a/x/y" "$TEST_ROOT/a/.git" "$TEST_ROOT/b/x/.git" \
     "$TEST_ROOT/b/x/y" "$TEST_ROOT/lit/child" "$XDG_CONFIG_HOME/tmux-sessionizer"
   cat >"$CONFIG_FILE" <<EOF
 TS_SEARCH_PATHS=($TEST_ROOT/a)
