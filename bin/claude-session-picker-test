@@ -1,0 +1,206 @@
+#!/usr/bin/env bash
+# claude-session-picker-test: exercises bin/claude-session-picker against a
+# throwaway session-state directory with stub tmux and review scripts, so the
+# suite needs no tmux server and never touches the real state.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PICKER="$SCRIPT_DIR/claude-session-picker"
+JQ="${JQ:-/usr/bin/jq}"
+
+TEST_ROOT="$(mktemp -d)"
+trap 'rm -rf "$TEST_ROOT"' EXIT
+
+readonly LIVE_PANE='%1'
+readonly STUB_SESSION='work'
+readonly TMUX_LOG="$TEST_ROOT/tmux.log"
+readonly REVIEW_LOG="$TEST_ROOT/review.log"
+readonly ESC=$'\e'
+
+export CLAUDE_SESSIONS_DIR="$TEST_ROOT/sessions"
+export TASK_TMUX="$TEST_ROOT/stub-tmux"
+export REVIEW_WINDOWS_SCRIPT="$TEST_ROOT/stub-review"
+unset CLAUDE_PICKER_FILTER
+
+failures=0
+checks=0
+
+assert_equal() {
+  local expected="$1" actual="$2" label="$3"
+  checks=$((checks + 1))
+  if [ "$expected" = "$actual" ]; then
+    printf '  ok   %s\n' "$label"
+  else
+    printf '  FAIL %s\n         expected: %s\n         actual:   %s\n' \
+      "$label" "$expected" "$actual"
+    failures=$((failures + 1))
+  fi
+}
+
+assert_starts_with() {
+  local prefix="$1" actual="$2" label="$3"
+  checks=$((checks + 1))
+  if [[ "$actual" == "$prefix"* ]]; then
+    printf '  ok   %s\n' "$label"
+  else
+    printf '  FAIL %s\n         expected prefix: %s\n         actual:          %s\n' \
+      "$label" "$prefix" "$actual"
+    failures=$((failures + 1))
+  fi
+}
+
+assert_contains() {
+  local needle="$1" haystack="$2" label="$3"
+  checks=$((checks + 1))
+  if [[ "$haystack" == *"$needle"* ]]; then
+    printf '  ok   %s\n' "$label"
+  else
+    printf '  FAIL %s\n         expected to contain: %s\n         actual:              %s\n' \
+      "$label" "$needle" "$haystack"
+    failures=$((failures + 1))
+  fi
+}
+
+assert_not_contains() {
+  local needle="$1" haystack="$2" label="$3"
+  checks=$((checks + 1))
+  if [[ "$haystack" != *"$needle"* ]]; then
+    printf '  ok   %s\n' "$label"
+  else
+    printf '  FAIL %s\n         expected not to contain: %s\n         actual:                  %s\n' \
+      "$label" "$needle" "$haystack"
+    failures=$((failures + 1))
+  fi
+}
+
+reset_state() {
+  rm -rf "$CLAUDE_SESSIONS_DIR"
+  mkdir -p "$CLAUDE_SESSIONS_DIR"
+  : > "$TMUX_LOG"
+  : > "$REVIEW_LOG"
+  export STUB_WINDOWS=''
+}
+
+# A tmux stand-in: logs argv, answers the few queries the picker makes.
+write_stubs() {
+  cat > "$TASK_TMUX" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$TMUX_LOG"
+case "$1" in
+  list-panes) printf '%s\n' "$LIVE_PANE" ;;
+  list-windows) printf '%s\n' "$STUB_WINDOWS" ;;
+  display-message)
+    case "${*: -1}" in
+      '#{session_name}') printf '%s\n' "$STUB_SESSION" ;;
+      '#{pane_current_path}') printf '%s\n' "$STUB_PANE_PATH" ;;
+    esac ;;
+esac
+STUB
+  cat > "$REVIEW_WINDOWS_SCRIPT" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$REVIEW_LOG"
+STUB
+  chmod +x "$TASK_TMUX" "$REVIEW_WINDOWS_SCRIPT"
+  export TMUX_LOG REVIEW_LOG LIVE_PANE STUB_SESSION
+}
+
+# Writes one state file shaped like the ones claude-session-hook emits.
+# Extra jq args (--arg title ...) are merged in by the caller via $extra.
+write_session() {
+  local sid="$1" extra="$2" cwd="${3:-$TEST_ROOT}"
+  "$JQ" -n --arg sid "$sid" --arg pane "$LIVE_PANE" --arg cwd "$cwd" \
+    "{session_id: \$sid, pane: \$pane, cwd: \$cwd, project: \"myproj\",
+      state: \"working\", updated_at: 100} + $extra" \
+    > "$CLAUDE_SESSIONS_DIR/$sid.json"
+}
+
+strip_ansi() { sed "s/${ESC}\\[[0-9;]*m//g"; }
+
+row_display() {
+  "$PICKER" --format-row "$CLAUDE_SESSIONS_DIR/$1.json" | cut -f3 | strip_ansi
+}
+
+test_row_label_prefers_ticket_and_title() {
+  reset_state
+  write_session s1 '{title: "Fix poll", ticket: "PLAT-1", name: "other"}'
+  assert_starts_with '● PLAT-1 Fix poll ' "$(row_display s1)" \
+    'label is "<ticket> <title>"'
+}
+
+test_row_label_title_without_ticket() {
+  reset_state
+  write_session s1 '{title: "Fix poll"}'
+  assert_starts_with '● Fix poll ' "$(row_display s1)" \
+    'title alone is the label'
+}
+
+test_row_label_falls_back_to_name_then_project() {
+  reset_state
+  write_session s1 '{name: "my-name"}'
+  assert_starts_with '● my-name ' "$(row_display s1)" 'no title falls back to name'
+  write_session s2 '{}'
+  assert_starts_with '● myproj ' "$(row_display s2)" 'no title and no name falls back to project'
+}
+
+test_row_label_flattens_tabs_and_newlines() {
+  reset_state
+  write_session s1 '{title: "a\tb\nc"}'
+  local row; row="$("$PICKER" --format-row "$CLAUDE_SESSIONS_DIR/s1.json")"
+  assert_equal 1 "$(printf '%s\n' "$row" | wc -l | tr -d ' ')" 'row stays on one line'
+  assert_equal 3 "$(printf '%s' "$row" | awk -F'\t' '{print NF}')" 'row keeps three columns'
+}
+
+test_default_filter_is_all() {
+  reset_state
+  write_session s1 '{title: "Untracked work"}'
+  assert_contains 'Untracked work' "$("$PICKER" --rows | strip_ansi)" \
+    'rows without a filter file list sessions that have no name'
+}
+
+test_open_reuses_existing_window() {
+  reset_state
+  local cwd="$TEST_ROOT/api-server"; mkdir -p "$cwd"
+  write_session s1 '{}' "$cwd"
+  STUB_WINDOWS='api-server:sh' STUB_PANE_PATH="$TEST_ROOT" "$PICKER" --open shell "$LIVE_PANE"
+  local log; log="$(cat "$TMUX_LOG")"
+  assert_contains 'select-window' "$log" 'existing window is selected'
+  assert_not_contains 'new-window' "$log" 'no second window is created'
+  assert_contains "switch-client -t $STUB_SESSION" "$log" 'client switches to the pane session'
+}
+
+test_open_creates_window_at_cwd() {
+  reset_state
+  local cwd="$TEST_ROOT/api-server"; mkdir -p "$cwd"
+  write_session s1 '{}' "$cwd"
+  STUB_WINDOWS='other:sh' STUB_PANE_PATH="$TEST_ROOT" "$PICKER" --open nvim "$LIVE_PANE"
+  local log; log="$(cat "$TMUX_LOG")"
+  assert_contains 'new-window' "$log" 'missing window is created'
+  assert_contains "-c $cwd" "$log" 'new window opens at the resolved cwd'
+  assert_contains 'api-server:nvim' "$log" 'window is named <repo>:nvim'
+  assert_contains 'nvim .' "$log" 'nvim window runs nvim'
+}
+
+test_open_review_delegates_to_review_script() {
+  reset_state
+  local cwd="$TEST_ROOT/api-server"; mkdir -p "$cwd"
+  write_session s1 '{}' "$cwd"
+  STUB_PANE_PATH="$TEST_ROOT" "$PICKER" --open review "$LIVE_PANE"
+  assert_equal "--session $STUB_SESSION --name api-server:review --focus $cwd" \
+    "$(cat "$REVIEW_LOG")" 'review script receives session, name, focus and cwd'
+}
+
+run_suite() {
+  write_stubs
+  test_row_label_prefers_ticket_and_title
+  test_row_label_title_without_ticket
+  test_row_label_falls_back_to_name_then_project
+  test_row_label_flattens_tabs_and_newlines
+  test_default_filter_is_all
+  test_open_reuses_existing_window
+  test_open_creates_window_at_cwd
+  test_open_review_delegates_to_review_script
+}
+
+run_suite
+printf '\n%d checks, %d failures\n' "$checks" "$failures"
+[ "$failures" -eq 0 ]

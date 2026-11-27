@@ -5,6 +5,7 @@ set -euo pipefail
 STATE_DIR="${CLAUDE_SESSIONS_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/claude-sessions}"
 JQ="${JQ:-/usr/bin/jq}"
 TASK_TMUX="${TASK_TMUX:-tmux}"
+REVIEW_WINDOWS_SCRIPT="${REVIEW_WINDOWS_SCRIPT:-$HOME/.claude/skills/review-locally/scripts/open-review-windows.sh}"
 SCRIPT_DIR="$(dirname "$(realpath "$0")")"
 NOW="${CLAUDE_SESSIONS_NOW:-$(date +%s)}"
 
@@ -12,21 +13,23 @@ RED=$'\e[31m'; YEL=$'\e[33m'; BLU=$'\e[34m'; GRY=$'\e[90m'; RST=$'\e[0m'
 
 # Sessions started by claude-new carry CLAUDE_SESSION_NAME, which the hook
 # records as .name; ad-hoc sessions have none. FILTER_FILE holds the current
-# mode ("named" or "all") so the fzf reload and this script agree on it.
+# mode ("named" or "all", default "all") so the fzf reload and this script
+# agree on it.
 FILTER_FILE="${CLAUDE_PICKER_FILTER:-}"
+readonly OPEN_KEYS_HINT='^o sh  ^v nvim  ^r review'
 
 read_filter() {
   if [ -n "$FILTER_FILE" ] && [ -s "$FILTER_FILE" ]; then
     cat "$FILTER_FILE"
   else
-    echo named
+    echo all
   fi
 }
 
 header_for() {
   case "$1" in
-    all) printf 'all  [⏎ jump  ^f named  ^x kill  ^k kill ad-hoc  ^c new]' ;;
-    *)   printf 'named  [⏎ jump  ^f all  ^x kill  ^k kill ad-hoc  ^c new]' ;;
+    all) printf 'all  [⏎ jump  ^f named  ^x kill  ^k kill ad-hoc  ^c new  %s]' "$OPEN_KEYS_HINT" ;;
+    *)   printf 'named  [⏎ jump  ^f all  ^x kill  ^k kill ad-hoc  ^c new  %s]' "$OPEN_KEYS_HINT" ;;
   esac
 }
 
@@ -79,6 +82,21 @@ clip_pad() {
   fi
 }
 
+# "<ticket> <title>" when the session has a title, else its name, else its
+# project. Tabs and newlines would break the tab-separated row.
+row_label() {
+  local f="$1" name="$2" project="$3" title ticket label
+  title="$("$JQ" -r '.title // ""' "$f")"
+  ticket="$("$JQ" -r '.ticket // ""' "$f")"
+  if [ -n "$title" ]; then
+    label="${ticket:+$ticket }$title"
+  else
+    label="${name:-$project}"
+  fi
+  label="${label//$'\t'/ }"; label="${label//$'\n'/ }"
+  printf '%s' "$label"
+}
+
 # Prints the sort keys and one picker row for a state file, tab-separated:
 # rank, updated_at, file, pane, display. Prints nothing if the filter hides it.
 format_row_with_sort_keys() {
@@ -89,7 +107,7 @@ format_row_with_sort_keys() {
   project="$("$JQ" -r '.project // "?"' "$f")"
   name="$("$JQ" -r '.name // ""' "$f")"
   [ "$mode" = all ] || [ -n "$name" ] || return 0
-  label="${name:-$project}"
+  label="$(row_label "$f" "$name" "$project")"
   prompt="$("$JQ" -r '.prompt // ""' "$f")"
   updated="$("$JQ" -r '.updated_at // 0' "$f")"
   prompt="${prompt//$'\t'/ }"; prompt="${prompt//$'\n'/ }"
@@ -198,19 +216,70 @@ jump() {
   "$TASK_TMUX" select-pane   -t "$pane"
 }
 
+# Window-name suffix per kind of window the picker can open.
+window_suffix() {
+  case "$1" in
+    shell)  echo sh ;;
+    nvim)   echo nvim ;;
+    review) echo review ;;
+    *)      return 1 ;;
+  esac
+}
+
+# Repo name of the tree at $1: its git toplevel, else the directory itself.
+repo_name_for() {
+  local toplevel
+  toplevel="$(git -C "$1" rev-parse --show-toplevel 2>/dev/null || true)"
+  basename "${toplevel:-$1}"
+}
+
+window_exists() {
+  "$TASK_TMUX" list-windows -t "$1" -F '#{window_name}' 2>/dev/null | grep -Fxq -- "$2"
+}
+
+create_window() {
+  local kind="$1" sess="$2" name="$3" cwd="$4"
+  if [ "$kind" = nvim ]; then
+    "$TASK_TMUX" new-window -d -t "$sess:" -n "$name" -c "$cwd" 'nvim .'
+  else
+    "$TASK_TMUX" new-window -d -t "$sess:" -n "$name" -c "$cwd"
+  fi
+}
+
+# Opens (or switches to) the window for $kind, at the directory Claude works in.
+open_window() {
+  local kind="$1" pane="$2" suffix sess fallback cwd name
+  suffix="$(window_suffix "$kind")" || { echo "Unknown kind: $kind" >&2; return 1; }
+  sess="$("$TASK_TMUX" display-message -p -t "$pane" '#{session_name}' 2>/dev/null || true)"
+  [ -n "$sess" ] || { echo "Pane $pane is gone." >&2; return 1; }
+  fallback="$("$TASK_TMUX" display-message -p -t "$pane" '#{pane_current_path}')"
+  cwd="$("$SCRIPT_DIR/tmux-claude-cwd" "$pane" "$fallback")"
+  name="$(repo_name_for "$cwd"):$suffix"
+  if [ "$kind" = review ]; then
+    bash "$REVIEW_WINDOWS_SCRIPT" --session "$sess" --name "$name" --focus "$cwd"
+    return
+  fi
+  window_exists "$sess" "$name" || create_window "$kind" "$sess" "$name" "$cwd"
+  "$TASK_TMUX" switch-client -t "$sess"
+  "$TASK_TMUX" select-window -t "$sess:=$name"
+}
+
 main() {
   local sel
   FILTER_FILE="$(mktemp -t claude-picker-filter)"
   export CLAUDE_PICKER_FILTER="$FILTER_FILE"
   trap 'rm -f "$FILTER_FILE"' EXIT
-  printf 'named' > "$FILTER_FILE"
+  printf 'all' > "$FILTER_FILE"
   sel="$(build_rows | fzf --ansi --delimiter '\t' --with-nth=3 --nth=-1 \
       --preview "$0 --watch {2}" --preview-window 'right,50%,follow' \
       --bind "ctrl-f:transform($0 --toggle)" \
       --bind "ctrl-x:execute-silent($0 --kill {2})+reload($0 --rows)" \
       --bind "ctrl-k:execute($0 --kill-unnamed)+reload($0 --rows)" \
-      --bind "ctrl-c:become(rm -f '$FILTER_FILE'; ~/bin/claude-new)" \
-      --prompt 'claude> ' --header "$(header_for named)")" || exit 0
+      --bind "ctrl-o:execute-silent($0 --open shell {2})" \
+      --bind "ctrl-v:execute-silent($0 --open nvim {2})" \
+      --bind "ctrl-r:execute-silent($0 --open review {2})" \
+      --bind "ctrl-c:become(rm -f '$FILTER_FILE'; $SCRIPT_DIR/claude-new)" \
+      --prompt 'claude> ' --header "$(header_for all)")" || exit 0
   [ -n "$sel" ] || exit 0
   local pane; pane="$(printf '%s' "$sel" | cut -f2)"
   jump "$pane"
@@ -223,6 +292,7 @@ case "${1:-}" in
   --kill)    kill_target "${2:-}" ;;
   --kill-unnamed) kill_unnamed ;;
   --watch)   watch_pane "${2:-}" ;;
+  --open)    open_window "${2:-}" "${3:-}" ;;
   --jump)    jump "${2:-}" ;;
   *)         main ;;
 esac
