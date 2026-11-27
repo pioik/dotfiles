@@ -63,6 +63,7 @@ manifest_lock() {
     mkdir "$lock_dir" 2>/dev/null && return 0
     if [ "$broke_stale" = false ] && lock_is_stale "$lock_dir"; then
       broke_stale=true
+      # Known race: another waiter may re-acquire between the stale check and this rmdir.
       rmdir "$lock_dir" 2>/dev/null
       continue
     fi
@@ -130,6 +131,10 @@ manifest_set() {
 manifest_create() {
   local id="$1" first_key main_dir key repos_json='{}'
   shift
+  if manifest_exists "$id"; then
+    printf 'manifest %s already exists\n' "$id" >&2
+    return 1
+  fi
   first_key="$(repo_key "$1")"
   for main_dir in "$@"; do
     key="$(repo_key "$main_dir")"

@@ -89,6 +89,23 @@ test_create_writes_defaults() {
   [ -f "$file" ]
 }
 
+test_create_refuses_existing_id() {
+  reset_state
+  manifest_create t-aaaaaa /x/api-server
+  manifest_set t-aaaaaa .prio '"high"'
+  local status=0 message
+  message="$(manifest_create t-aaaaaa /x/other 2>&1)" || status=$?
+  assert_equal '1' "$status" 'create over active id fails'
+  assert_matches 'already exists' "$message" 'message explains refusal'
+  assert_equal 'high' "$(manifest_get t-aaaaaa .prio)" 'active manifest unchanged'
+  manifest_archive t-aaaaaa
+  status=0
+  manifest_create t-aaaaaa /x/other 2>/dev/null || status=$?
+  assert_equal '1' "$status" 'create over archived id fails'
+  assert_equal '0' "$([ -f "$CLAUDE_TASKS_DIR/t-aaaaaa.json" ] && echo 1 || echo 0)" \
+    'no active file created'
+}
+
 test_set_and_get_roundtrip() {
   reset_state
   manifest_create t-aaaaaa /x/api-server
@@ -208,6 +225,7 @@ TEST_FUNCTIONS=(
   test_new_id_format
   test_repo_key_strips_trailing_slash
   test_create_writes_defaults
+  test_create_refuses_existing_id
   test_set_and_get_roundtrip
   test_set_is_atomic_under_concurrent_writes
   test_stale_lock_is_broken
