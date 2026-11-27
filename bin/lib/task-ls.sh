@@ -9,6 +9,7 @@ source "${BASH_SOURCE[0]%/*}/task-manifest.sh"
 
 TASK_TMUX="${TASK_TMUX:-tmux}"
 SNIPPET_MAX_LENGTH=60
+STATE_SESSION_ID_PATTERN='^[A-Za-z0-9_-]+$'
 
 # jq helper: the manifest's repo keys, primary first, then insertion order.
 JQ_REPO_KEYS='def repo_keys: .primary as $primary
@@ -16,7 +17,9 @@ JQ_REPO_KEYS='def repo_keys: .primary as $primary
 
 # One line per manifest or live session: "archive\t<id>" for an ephemeral
 # manifest whose pane is gone, else "row\t<json>". A manifest is live when the
-# state file of its session_id names a pane tmux still lists.
+# state file of its session_id names a pane tmux still lists. With $prune,
+# also "prune\t<session-id>" for a state file whose pane is gone and whose
+# session no manifest links (linked ones feed dormant rows).
 LS_FILTER="$JQ_REPO_KEYS"'
 def flat: tostring | gsub("\\s+"; " ") | sub("^ "; "") | sub(" $"; "");
 def snippet: ((.prompt // "") | flat) as $prompt
@@ -37,6 +40,9 @@ def pane_live($live): (.pane // "") as $pane | $pane != "" and any($live[]; . ==
        snippet: (($state // {}) | snippet), updated_at: ($state.updated_at // .created_at // 0),
        dormant: (.parked == true or ($is_live | not)), ephemeral: (.ephemeral == true)
      } | tojson) end),
+  ($states[] | select($prune and .session_id != null and (pane_live($live) | not)
+     and (.session_id as $sid | [$all[] | .session_id] | index($sid) | not))
+   | "prune\t\(.session_id)"),
   ($states[] | select((.session_id as $sid | $registered | index($sid) | not) and pane_live($live))
    | "row\t" + ({
        id: "", title: (.title // .project // ""), ticket: (.ticket // ""), prio: "low", tags: [],
@@ -64,15 +70,29 @@ cat_state_files() {
   cat /dev/null ${files[@]+"${files[@]}"}
 }
 
-live_panes() {
-  "$TASK_TMUX" list-panes -a -F '#{pane_id}' 2>/dev/null || true
+# The live pane ids; non-zero when tmux could not list them.
+tmux_pane_list() {
+  "$TASK_TMUX" list-panes -a -F '#{pane_id}' 2>/dev/null
 }
 
-# Archives orphaned ephemeral manifests, then prints one JSON row per line.
+live_panes() {
+  tmux_pane_list || true
+}
+
+# Deletes the state file of <session-id>; ids come from file contents, so only
+# plain ones are trusted as a file name.
+prune_state_file() {
+  [[ "$1" =~ $STATE_SESSION_ID_PATTERN ]] && rm -f "$(sessions_dir)/$1.json"
+}
+
+# Archives orphaned ephemeral manifests and deletes orphaned state files (only
+# when tmux listed its panes, so a tmux hiccup deletes nothing), then prints
+# one JSON row per line.
 ls_json() {
-  local merged kind payload rows=()
+  local merged kind payload panes prune=true rows=()
+  panes="$(tmux_pane_list)" || prune=false
   if ! merged="$("$JQ" -rn --slurpfile manifests <(manifest_all_json) --slurpfile states <(cat_state_files) \
-    --arg panes "$(live_panes)" --argjson max "$SNIPPET_MAX_LENGTH" "$LS_FILTER")"; then
+    --arg panes "$panes" --argjson prune "$prune" --argjson max "$SNIPPET_MAX_LENGTH" "$LS_FILTER")"; then
     printf 'task: could not merge manifests with live sessions\n' >&2
     return 1
   fi
@@ -80,6 +100,7 @@ ls_json() {
     case "$kind" in
       archive) manifest_archive "$payload" || printf 'task: could not archive %s\n' "$payload" >&2 ;;
       row) rows+=("$payload") ;;
+      prune) prune_state_file "$payload" || printf 'task: could not delete the state file of %s\n' "$payload" >&2 ;;
     esac
   done <<<"$merged"
   [ "${#rows[@]}" -eq 0 ] || printf '%s\n' "${rows[@]}"

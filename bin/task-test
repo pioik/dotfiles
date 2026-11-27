@@ -703,7 +703,8 @@ SNIPPET_MAX_LENGTH=60
 
 # A TASK_TMUX stub: logs each call's argv (one line, args joined by ' | ')
 # to $TMUX_LOG, answers list-panes with $STUB_LIVE_PANES and has-session
-# -t =<name> with success only for names listed in $STUB_SESSIONS.
+# -t =<name> with success only for names listed in $STUB_SESSIONS; list-panes
+# fails when $STUB_LIST_PANES_FAIL is set.
 # display-message -p answers #{session_name} with $STUB_PANE_SESSION (failing,
 # like a gone pane, when unset) and #{pane_current_command} with
 # $STUB_PANE_COMMAND (default claude). A kill-* while $STUB_KILL_CHECK_FILE
@@ -718,6 +719,7 @@ shift
 for arg in "$@"; do joined="$joined | $arg"; done
 printf '%s\n' "$joined" >>"$TMUX_LOG"
 if [ "${joined%% *}" = 'list-panes' ]; then
+  [ -z "${STUB_LIST_PANES_FAIL:-}" ] || exit 1
   for pane in ${STUB_LIVE_PANES:-}; do printf '%s\n' "$pane"; done
 fi
 if [ "${joined%% *}" = 'has-session' ]; then
@@ -751,7 +753,7 @@ reset_cli_state() {
   mkdir -p "$CLAUDE_SESSIONS_DIR"
   : >"$TMUX_LOG"
   unset CLAUDE_TASK_ID TMUX_PANE STUB_LIVE_PANES STUB_SESSIONS STUB_PANE_SESSION STUB_PANE_COMMAND
-  unset STUB_KILL_CHECK_FILE
+  unset STUB_KILL_CHECK_FILE STUB_LIST_PANES_FAIL
   write_tmux_stub
   FIXTURE_TOPLEVEL="$(git -C "$FIXTURE_MAIN" rev-parse --show-toplevel)"
 }
@@ -1028,6 +1030,26 @@ test_ls_includes_unregistered_live_sessions() {
     'unregistered row shape'
   write_state_file "$TEST_SESSION_ID" '%4' needs-you
   assert_equal 'proj' "$(STUB_LIVE_PANES='%4' "$TASK_BIN" ls --json | "$JQ" -r .title)" 'title falls back to project'
+}
+
+test_ls_cleans_orphaned_state_files() {
+  reset_cli_state
+  manifest_create t-aaaaaa "$FIXTURE_TOPLEVEL"
+  manifest_link_session t-aaaaaa "$TEST_SESSION_ID" /x
+  write_state_file "$TEST_SESSION_ID" '%1' idle
+  write_state_file "$OTHER_SESSION_ID" '%2' working
+  write_state_file 'live-unlinked' '%3' working
+  STUB_LIVE_PANES='%3' "$TASK_BIN" ls --json >/dev/null
+  assert_file "$CLAUDE_SESSIONS_DIR/$TEST_SESSION_ID.json" 'dead state file linked to a task kept'
+  assert_no_file "$CLAUDE_SESSIONS_DIR/$OTHER_SESSION_ID.json" 'dead unlinked state file deleted'
+  assert_file "$CLAUDE_SESSIONS_DIR/live-unlinked.json" 'live unlinked state file kept'
+}
+
+test_ls_keeps_state_files_when_tmux_fails() {
+  reset_cli_state
+  write_state_file "$OTHER_SESSION_ID" '%2' working
+  STUB_LIST_PANES_FAIL=1 "$TASK_BIN" ls --json >/dev/null
+  assert_file "$CLAUDE_SESSIONS_DIR/$OTHER_SESSION_ID.json" 'no state file deleted without a pane list'
 }
 
 test_ls_archives_orphaned_ephemeral() {
@@ -1932,6 +1954,8 @@ TEST_FUNCTIONS=(
   test_ls_merges_live_state
   test_ls_marks_parked_and_paneless_dormant
   test_ls_includes_unregistered_live_sessions
+  test_ls_cleans_orphaned_state_files
+  test_ls_keeps_state_files_when_tmux_fails
   test_ls_archives_orphaned_ephemeral
   test_rename_sets_user_title_and_clears_ephemeral
   test_adhoc_and_end_lifecycle
