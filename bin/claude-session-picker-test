@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # claude-session-picker-test: exercises bin/claude-session-picker against a
-# throwaway session-state directory with stub tmux and review scripts, so the
-# suite needs no tmux server and never touches the real state.
+# throwaway session-state directory with stub tmux, task, fzf and review
+# scripts, so the suite needs no tmux server and never touches the real state.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -15,12 +15,19 @@ readonly LIVE_PANE='%1'
 readonly STUB_SESSION='work'
 readonly TMUX_LOG="$TEST_ROOT/tmux.log"
 readonly REVIEW_LOG="$TEST_ROOT/review.log"
+readonly TASK_LOG="$TEST_ROOT/task.log"
+readonly FZF_LOG="$TEST_ROOT/fzf.log"
+readonly STUB_ROWS_FILE="$TEST_ROOT/rows.jsonl"
 readonly ESC=$'\e'
 
 export CLAUDE_SESSIONS_DIR="$TEST_ROOT/sessions"
+export CLAUDE_TASKS_DIR="$TEST_ROOT/tasks"
 export TASK_TMUX="$TEST_ROOT/stub-tmux"
+export TASK_BIN="$TEST_ROOT/stub-task"
+export TASK_FZF="$TEST_ROOT/stub-fzf"
+export CREATE_DIRS_BIN="$TEST_ROOT/stub-dirs"
 export REVIEW_WINDOWS_SCRIPT="$TEST_ROOT/stub-review"
-unset CLAUDE_PICKER_FILTER
+unset CLAUDE_TASK_ID STUB_FILTER
 
 failures=0
 checks=0
@@ -78,6 +85,9 @@ reset_state() {
   mkdir -p "$CLAUDE_SESSIONS_DIR"
   : > "$TMUX_LOG"
   : > "$REVIEW_LOG"
+  : > "$TASK_LOG"
+  : > "$FZF_LOG"
+  : > "$STUB_ROWS_FILE"
   export STUB_WINDOWS=''
 }
 
@@ -102,12 +112,34 @@ STUB
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$REVIEW_LOG"
 STUB
-  chmod +x "$TASK_TMUX" "$REVIEW_WINDOWS_SCRIPT"
-  export TMUX_LOG REVIEW_LOG LIVE_PANE STUB_SESSION
+  # The task stand-in: logs argv (and CLAUDE_TASK_ID), prints canned rows,
+  # filter state and done/sweep output.
+  cat > "$TASK_BIN" <<'STUB'
+#!/usr/bin/env bash
+printf '%s%s\n' "$*" "${CLAUDE_TASK_ID:+ (CLAUDE_TASK_ID=$CLAUDE_TASK_ID)}" >> "$TASK_LOG"
+case "$1" in
+  ls) cat "$STUB_ROWS_FILE" ;;
+  filter) printf '%s\n' "${STUB_FILTER:-|}" ;;
+  done) [ -z "${STUB_DONE_OUTPUT:-}" ] || printf '%s\n' "$STUB_DONE_OUTPUT"; exit "${STUB_DONE_STATUS:-0}" ;;
+  sweep) printf '%s\n' "${STUB_SWEEP_OUTPUT:-}" ;;
+esac
+STUB
+  cat > "$TASK_FZF" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$FZF_LOG"
+cat > /dev/null
+printf '%s\n' "${STUB_FZF_CHOICE:-}"
+STUB
+  cat > "$CREATE_DIRS_BIN" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' /some/dir
+STUB
+  chmod +x "$TASK_TMUX" "$REVIEW_WINDOWS_SCRIPT" "$TASK_BIN" "$TASK_FZF" "$CREATE_DIRS_BIN"
+  export TMUX_LOG REVIEW_LOG TASK_LOG FZF_LOG STUB_ROWS_FILE LIVE_PANE STUB_SESSION
 }
 
-# Writes one state file shaped like the ones claude-session-hook emits.
-# Extra jq args (--arg title ...) are merged in by the caller via $extra.
+# Writes one state file shaped like the ones claude-session-hook emits; the
+# open tests resolve the pane cwd from it.
 write_session() {
   local sid="$1" extra="$2" cwd="${3:-$TEST_ROOT}"
   "$JQ" -n --arg sid "$sid" --arg pane "$LIVE_PANE" --arg cwd "$cwd" \
@@ -116,47 +148,181 @@ write_session() {
     > "$CLAUDE_SESSIONS_DIR/$sid.json"
 }
 
+# add_row <id> <state> <prio> <updated_at> [jq object merged in]: appends one
+# `task ls --json` row to what the stub task prints. "dormant" rows have no pane.
+add_row() {
+  local extra="${5:-}"
+  "$JQ" -cn --arg id "$1" --arg state "$2" --arg prio "$3" --argjson updated "$4" \
+    "{id: \$id, title: (\"title-\" + \$id), ticket: \"\", prio: \$prio, tags: [],
+      state: \$state, pane: (if \$state == \"dormant\" then \"\" else \"%\" + \$id end),
+      repos: [], snippet: \"\", updated_at: \$updated, dormant: (\$state == \"dormant\"),
+      ephemeral: false} + ${extra:-{\}}" >> "$STUB_ROWS_FILE"
+}
+
 strip_ansi() { sed "s/${ESC}\\[[0-9;]*m//g"; }
 
-row_display() {
-  "$PICKER" --format-row "$CLAUDE_SESSIONS_DIR/$1.json" | cut -f3 | strip_ansi
+row_ids() { "$PICKER" --rows | cut -f1 | tr '\n' ' ' | sed 's/ $//'; }
+
+row_display_of() {
+  "$PICKER" --rows | awk -F'\t' -v id="$1" '$1 == id {print $3}' | strip_ansi
 }
 
-test_row_label_prefers_ticket_and_title() {
+test_sort_state_then_prio_then_recency() {
   reset_state
-  write_session s1 '{title: "Fix poll", ticket: "PLAT-1", name: "other"}'
-  assert_starts_with '● PLAT-1 Fix poll ' "$(row_display s1)" \
-    'label is "<ticket> <title>"'
+  add_row a idle high 500
+  add_row b needs-you low 100
+  add_row c your-turn medium 100
+  add_row d your-turn high 100
+  add_row e your-turn high 300
+  assert_equal 'b e d c a' "$(row_ids)" 'rows sort by state, then prio, then newest first'
 }
 
-test_row_label_title_without_ticket() {
+test_dormant_last() {
   reset_state
-  write_session s1 '{title: "Fix poll"}'
-  assert_starts_with '● Fix poll ' "$(row_display s1)" \
-    'title alone is the label'
+  add_row live idle low 100
+  add_row newlow dormant low 900
+  add_row oldhigh dormant high 200
+  add_row parked idle high 950 '{dormant: true}'
+  assert_equal 'live parked oldhigh newlow' "$(row_ids)" \
+    'dormant rows go last, by prio then recency, whatever their state'
 }
 
-test_row_label_falls_back_to_name_then_project() {
+test_filter_applied_to_rows() {
   reset_state
-  write_session s1 '{name: "my-name"}'
-  assert_starts_with '● my-name ' "$(row_display s1)" 'no title falls back to name'
-  write_session s2 '{}'
-  assert_starts_with '● myproj ' "$(row_display s2)" 'no title and no name falls back to project'
+  add_row lowtag idle low 100 '{tags: ["scratch"]}'
+  add_row high idle high 100
+  add_row hightag idle high 200 '{tags: ["scratch"]}'
+  add_row urgent needs-you low 100
+  assert_equal 'urgent hightag' "$(STUB_FILTER='high|scratch' row_ids)" \
+    'only rows matching prio and tags pass; needs-you always does'
 }
 
-test_row_label_flattens_tabs_and_newlines() {
+test_task_bin_called_once_per_reload() {
   reset_state
-  write_session s1 '{title: "a\tb\nc"}'
-  local row; row="$("$PICKER" --format-row "$CLAUDE_SESSIONS_DIR/s1.json")"
-  assert_equal 1 "$(printf '%s\n' "$row" | wc -l | tr -d ' ')" 'row stays on one line'
-  assert_equal 3 "$(printf '%s' "$row" | awk -F'\t' '{print NF}')" 'row keeps three columns'
+  add_row a idle low 100
+  "$PICKER" --rows > /dev/null
+  assert_equal 1 "$(grep -c '^ls --json$' "$TASK_LOG")" 'one task ls --json per reload'
+  assert_equal 1 "$(grep -c '^filter --get$' "$TASK_LOG")" 'one task filter --get per reload'
 }
 
-test_default_filter_is_all() {
+test_row_columns() {
   reset_state
-  write_session s1 '{title: "Untracked work"}'
-  assert_contains 'Untracked work' "$("$PICKER" --rows | strip_ansi)" \
-    'rows without a filter file list sessions that have no name'
+  add_row t1 your-turn high 100 '{ticket: "PLAT-1", title: "Fix poll", tags: ["debug", "ops"],
+    repos: ["api", "web"], snippet: "check logs"}'
+  local display; display="$(row_display_of t1)"
+  assert_starts_with '● H PLAT-1 Fix poll ' "$display" 'dot, prio letter, then "<ticket> <title>"'
+  assert_contains 'debug,ops' "$display" 'tags are a comma list'
+  assert_contains 'your-turn' "$display" 'state is shown'
+  assert_contains 'api·web' "$display" 'repos are joined with ·'
+  assert_contains 'check logs' "$display" 'snippet is shown'
+  assert_contains 'ago' "$display" 'age is shown'
+}
+
+test_row_label_falls_back_to_title_then_id() {
+  reset_state
+  add_row t1 idle medium 100 '{title: "Only title"}'
+  add_row t2 idle low 100 '{title: ""}'
+  assert_starts_with '● M Only title ' "$(row_display_of t1)" 'title alone is the label'
+  assert_starts_with '● L t2 ' "$(row_display_of t2)" 'no title falls back to the id'
+}
+
+test_row_fields_are_id_pane_display() {
+  reset_state
+  add_row t1 idle low 100 '{title: "a\tb\nc"}'
+  add_row '' working low 100 '{pane: "%7"}'
+  local rows; rows="$("$PICKER" --rows)"
+  assert_equal 2 "$(printf '%s\n' "$rows" | wc -l | tr -d ' ')" 'each row stays on one line'
+  assert_equal '3 3' "$(printf '%s\n' "$rows" | awk -F'\t' '{print NF}' | tr '\n' ' ' | sed 's/ $//')" \
+    'rows have exactly id, pane and display'
+  assert_contains $'\t%7\t' "$rows" 'unregistered row keeps its pane with an empty id'
+}
+
+test_header_shows_filter() {
+  reset_state
+  local header
+  header="$(STUB_FILTER='high,medium|scratch' "$PICKER" --header)"
+  assert_equal 'filter: high,medium · scratch' "$(head -n1 <<<"$header")" 'header line 1 names the filter'
+  assert_contains 'alt-f filter' "$(sed -n 2p <<<"$header")" 'header line 2 lists the keys'
+  header="$("$PICKER" --header)"
+  assert_equal 'filter: any · any' "$(head -n1 <<<"$header")" 'empty filter groups read any'
+}
+
+test_enter_jumps_live_and_resumes_dormant() {
+  reset_state
+  "$PICKER" --enter t1 ''
+  assert_contains 'resume t1' "$(cat "$TASK_LOG")" 'dormant row resumes its task'
+  "$PICKER" --enter t2 "$LIVE_PANE"
+  assert_contains "switch-client -t $STUB_SESSION" "$(cat "$TMUX_LOG")" 'live row jumps to its pane'
+  assert_not_contains 'resume t2' "$(cat "$TASK_LOG")" 'live row is not resumed'
+}
+
+test_unregistered_row_uses_kill_target() {
+  reset_state
+  "$PICKER" --done '' "$LIVE_PANE" < /dev/null > /dev/null
+  assert_contains "kill-window -t $LIVE_PANE" "$(cat "$TMUX_LOG")" 'unregistered row is killed like today'
+  assert_not_contains 'done' "$(cat "$TASK_LOG")" 'no task done for an unregistered row'
+}
+
+test_done_wrapper_pauses_only_on_kept() {
+  reset_state
+  local output
+  output="$(STUB_DONE_STATUS=1 STUB_DONE_OUTPUT='kept api /wt: dirty' \
+    "$PICKER" --done t1 "$LIVE_PANE" < /dev/null)"
+  assert_contains 'done t1' "$(cat "$TASK_LOG")" 'task row runs task done'
+  assert_contains 'kept api /wt: dirty' "$output" 'kept lines are shown'
+  assert_contains 'press any key' "$output" 'a kept worktree waits for a key'
+  output="$(STUB_DONE_STATUS=0 STUB_DONE_OUTPUT='done t1' "$PICKER" --done t1 "$LIVE_PANE" < /dev/null)"
+  assert_contains 'done t1' "$output" 'success output is shown'
+  assert_not_contains 'press any key' "$output" 'full success returns at once'
+}
+
+test_sweep_wrapper_pauses_only_on_skipped() {
+  reset_state
+  local output
+  output="$(STUB_SWEEP_OUTPUT=$'skipped t1: kept api\nswept 0, skipped 1' "$PICKER" --sweep < /dev/null)"
+  assert_contains 'skipped t1: kept api' "$output" 'sweep output is shown'
+  assert_contains 'press any key' "$output" 'a skipped task waits for a key'
+  output="$(STUB_SWEEP_OUTPUT=$'swept t1\nswept 1, skipped 0' "$PICKER" --sweep < /dev/null)"
+  assert_not_contains 'press any key' "$output" 'a clean sweep returns at once'
+}
+
+test_task_keys_ignore_unregistered_rows() {
+  reset_state
+  "$PICKER" --park '' || true
+  assert_equal '' "$(cat "$TASK_LOG")" 'park on an unregistered row does not call task'
+  assert_contains 'display-message' "$(cat "$TMUX_LOG")" 'the user is told why'
+  "$PICKER" --park t1
+  assert_contains 'park t1' "$(cat "$TASK_LOG")" 'park on a task row calls task park'
+}
+
+test_open_row_uses_task_open_for_tasks() {
+  reset_state
+  "$PICKER" --open-row nvim t1 "$LIVE_PANE"
+  assert_equal 'open --nvim t1' "$(cat "$TASK_LOG")" 'task row opens via task open'
+}
+
+test_add_runs_task_add_for_the_row() {
+  reset_state
+  STUB_FZF_CHOICE="$TEST_ROOT/repo" "$PICKER" --add t1 < /dev/null > /dev/null
+  assert_equal "add $TEST_ROOT/repo (CLAUDE_TASK_ID=t1)" "$(cat "$TASK_LOG")" \
+    'chosen dir is added to the row task'
+}
+
+test_rename_prefills_title() {
+  reset_state
+  add_row t1 idle low 100 '{title: "Old"}'
+  STUB_FZF_CHOICE='New title' "$PICKER" --rename t1 < /dev/null
+  assert_contains '--query Old' "$(cat "$FZF_LOG")" 'rename prompt is prefilled with the title'
+  assert_contains 'rename t1 New title' "$(cat "$TASK_LOG")" 'typed title is passed to task rename'
+}
+
+test_open_row_falls_back_to_pane_for_unregistered() {
+  reset_state
+  local cwd="$TEST_ROOT/api-server"; mkdir -p "$cwd"
+  write_session s1 '{}' "$cwd"
+  STUB_WINDOWS='@5 api-server:sh' STUB_PANE_PATH="$TEST_ROOT" "$PICKER" --open-row shell '' "$LIVE_PANE"
+  assert_contains 'select-window -t @5' "$(cat "$TMUX_LOG")" 'unregistered row opens at its pane like today'
+  assert_equal '' "$(cat "$TASK_LOG")" 'no task open for an unregistered row'
 }
 
 test_open_reuses_existing_window() {
@@ -258,11 +424,23 @@ test_unknown_option_prints_usage_and_exits_2() {
 
 run_suite() {
   write_stubs
-  test_row_label_prefers_ticket_and_title
-  test_row_label_title_without_ticket
-  test_row_label_falls_back_to_name_then_project
-  test_row_label_flattens_tabs_and_newlines
-  test_default_filter_is_all
+  test_sort_state_then_prio_then_recency
+  test_dormant_last
+  test_filter_applied_to_rows
+  test_task_bin_called_once_per_reload
+  test_row_columns
+  test_row_label_falls_back_to_title_then_id
+  test_row_fields_are_id_pane_display
+  test_header_shows_filter
+  test_enter_jumps_live_and_resumes_dormant
+  test_unregistered_row_uses_kill_target
+  test_done_wrapper_pauses_only_on_kept
+  test_sweep_wrapper_pauses_only_on_skipped
+  test_task_keys_ignore_unregistered_rows
+  test_open_row_uses_task_open_for_tasks
+  test_open_row_falls_back_to_pane_for_unregistered
+  test_add_runs_task_add_for_the_row
+  test_rename_prefills_title
   test_open_reuses_existing_window
   test_open_creates_window_at_cwd
   test_open_review_delegates_to_review_script

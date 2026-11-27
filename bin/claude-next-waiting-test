@@ -17,6 +17,8 @@ readonly PICKER_LOG="$TEST_ROOT/picker.log"
 export CLAUDE_SESSIONS_DIR="$TEST_ROOT/sessions"
 export TASK_TMUX="$TEST_ROOT/stub-tmux"
 export CLAUDE_PICKER="$TEST_ROOT/stub-picker"
+export TASK_BIN="$TEST_ROOT/stub-task"
+readonly STUB_ROWS_FILE="$TEST_ROOT/rows.jsonl"
 
 failures=0
 checks=0
@@ -50,6 +52,7 @@ reset_state() {
   mkdir -p "$CLAUDE_SESSIONS_DIR"
   : > "$TMUX_LOG"
   : > "$PICKER_LOG"
+  : > "$STUB_ROWS_FILE"
   export STUB_LIVE_PANES='%1 %2 %3 %4 %5'
   export STUB_CURRENT_PANE='%9'
 }
@@ -69,8 +72,12 @@ STUB
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$PICKER_LOG"
 STUB
-  chmod +x "$TASK_TMUX" "$CLAUDE_PICKER"
-  export TMUX_LOG PICKER_LOG
+  cat > "$TASK_BIN" <<'STUB'
+#!/usr/bin/env bash
+[ "$*" = "ls --json" ] && cat "$STUB_ROWS_FILE"
+STUB
+  chmod +x "$TASK_TMUX" "$CLAUDE_PICKER" "$TASK_BIN"
+  export TMUX_LOG PICKER_LOG STUB_ROWS_FILE
 }
 
 # write_session <name> <pane> <state> <updated_at>
@@ -95,6 +102,24 @@ test_order_ties_broken_by_older_first() {
   write_session b %2 needs-you 100
   write_session c %3 needs-you 200
   assert_equal '%2 %3 %1' "$(order)" 'same state sorts by updated_at ascending'
+}
+
+# task_row <pane> <prio>: a `task ls --json` row for a registered live pane.
+task_row() {
+  "$JQ" -cn --arg pane "$1" --arg prio "$2" '{id: "t", pane: $pane, prio: $prio}' >> "$STUB_ROWS_FILE"
+}
+
+test_order_high_prio_first() {
+  reset_state
+  write_session a %1 needs-you 100
+  write_session b %2 needs-you 300
+  write_session c %3 needs-you 50
+  write_session d %4 your-turn 10
+  task_row %1 low
+  task_row %2 high
+  task_row %4 high
+  assert_equal '%2 %3 %1 %4' "$(order)" \
+    'prio sorts between state and age; unregistered panes count as low'
 }
 
 test_skips_working_and_idle() {
@@ -152,6 +177,7 @@ run_suite() {
   write_stubs
   test_order_needs_you_before_your_turn
   test_order_ties_broken_by_older_first
+  test_order_high_prio_first
   test_skips_working_and_idle
   test_skips_dead_panes
   test_cycles_past_current_pane

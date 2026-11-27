@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # claude-next-waiting: jump to the next Claude session that is waiting on you.
-# Sessions are ordered needs-you before your-turn, older first within a state.
+# Sessions are ordered needs-you before your-turn, then by task priority (high
+# first; panes with no task count as low), then older first.
 #   claude-next-waiting          jump to the first waiting pane after the current one
 #   claude-next-waiting --order  print waiting live pane ids, one per line, in jump order
 set -euo pipefail
@@ -10,15 +11,27 @@ JQ="${JQ:-/usr/bin/jq}"
 TASK_TMUX="${TASK_TMUX:-tmux}"
 SCRIPT_DIR="$(dirname "$(realpath "$0")")"
 PICKER="${CLAUDE_PICKER:-$SCRIPT_DIR/claude-session-picker}"
+TASK_BIN="${TASK_BIN:-$SCRIPT_DIR/task}"
 NO_WAITING_MESSAGE='no Claude session is waiting'
+
+# A JSON object mapping each live task pane to its prio, from one `task ls`.
+# A failing `task ls` (its error reaches stderr) leaves every pane low.
+pane_prios() {
+  local rows
+  rows="$("$TASK_BIN" ls --json)" || rows=''
+  "$JQ" -cn --arg rows "$rows" \
+    '[$rows | splits("\n") | select(. != "") | fromjson | select((.pane // "") != "")
+      | {key: .pane, value: .prio}] | from_entries'
+}
 
 # Waiting panes in jump order, regardless of liveness.
 waiting_panes() {
   local files=("$STATE_DIR"/*.json)
   [ -e "${files[0]}" ] || return 0
-  "$JQ" -rs '
+  "$JQ" -rs --argjson prios "$(pane_prios)" '
+    def prio_rank: {high: 0, medium: 1}[$prios[.pane // ""] // "low"] // 2;
     map(select(.state == "needs-you" or .state == "your-turn"))
-    | sort_by([(if .state == "needs-you" then 0 else 1 end), (.updated_at // 0)])
+    | sort_by([(if .state == "needs-you" then 0 else 1 end), prio_rank, (.updated_at // 0)])
     | .[].pane' "${files[@]}"
 }
 

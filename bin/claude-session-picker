@@ -1,45 +1,67 @@
 #!/usr/bin/env bash
-# claude-session-picker: triage picker for active Claude Code sessions.
+# claude-session-picker: triage picker over `task ls`, the Claude Code tasks
+# and live sessions, filtered by the task filter and sorted by urgency, with
+# keys to jump, resume, open, edit, park and finish them.
 set -euo pipefail
 
-STATE_DIR="${CLAUDE_SESSIONS_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/claude-sessions}"
 JQ="${JQ:-/usr/bin/jq}"
 SCRIPT_DIR="$(dirname "$(realpath "$0")")"
 # shellcheck source=lib/tmux-window.sh
 source "$SCRIPT_DIR/lib/tmux-window.sh"
+# shellcheck source=lib/task-screen.sh
+source "$SCRIPT_DIR/lib/task-screen.sh"
+# shellcheck source=lib/task-manifest.sh
+source "$SCRIPT_DIR/lib/task-manifest.sh"
 NOW="${CLAUDE_SESSIONS_NOW:-$(date +%s)}"
+TASK_BIN="${TASK_BIN:-$SCRIPT_DIR/task}"
+TASK_FZF="${TASK_FZF:-fzf}"
+DIRS_BIN="${CREATE_DIRS_BIN:-$SCRIPT_DIR/sessionizer-dirs}"
 
 RED=$'\e[31m'; YEL=$'\e[33m'; BLU=$'\e[34m'; GRY=$'\e[90m'; RST=$'\e[0m'
 
-# Sessions started by claude-new carry CLAUDE_SESSION_NAME, which the hook
-# records as .name; ad-hoc sessions have none. FILTER_FILE holds the current
-# mode ("named" or "all", default "all") so the fzf reload and this script
-# agree on it.
-FILTER_FILE="${CLAUDE_PICKER_FILTER:-}"
-readonly OPEN_KEYS_HINT='^o sh  ^v nvim  ^r review'
+# One constant per key, so swapping a key is a one-line change.
+readonly KEY_CREATE='ctrl-c'
+readonly KEY_META='ctrl-t'
+readonly KEY_FILTER='alt-f'
+readonly KEY_OPEN_SHELL='ctrl-o'
+readonly KEY_OPEN_NVIM='ctrl-v'
+readonly KEY_OPEN_REVIEW='ctrl-r'
+readonly KEY_ADD='alt-a'
+readonly KEY_RENAME='alt-r'
+readonly KEY_PARK='alt-z'
+readonly KEY_DONE='ctrl-x'
+readonly KEY_SWEEP='alt-k'
+readonly KEY_HINTS=("enter:jump" "$KEY_CREATE:new" "$KEY_META:meta" "$KEY_FILTER:filter"
+  "$KEY_OPEN_SHELL:sh" "$KEY_OPEN_NVIM:nvim" "$KEY_OPEN_REVIEW:review" "$KEY_ADD:add"
+  "$KEY_RENAME:rename" "$KEY_PARK:park" "$KEY_DONE:done" "$KEY_SWEEP:sweep")
 
-read_filter() {
-  if [ -n "$FILTER_FILE" ] && [ -s "$FILTER_FILE" ]; then
-    cat "$FILTER_FILE"
-  else
-    echo all
-  fi
-}
+readonly LABEL_WIDTH=32
+readonly TAGS_WIDTH=14
+readonly STATE_WIDTH=10
+readonly REPOS_WIDTH=20
+readonly SNIPPET_WIDTH=40
+readonly AGE_WIDTH=8
+readonly FILTER_ANY='any'
+readonly EMPTY_FILTER='|'
+readonly PRESS_ANY_KEY='press any key'
+readonly NOT_A_TASK_MESSAGE='this session is not a task'
+readonly SKIPPED_LINE_PATTERN='^skipped '
+readonly FZF_NO_MATCH_STATUS=1
+readonly FZF_INTERRUPTED_STATUS=130
+# Separates the jq record fields: unlike a tab, bash's read keeps empty fields.
+readonly FIELD_SEPARATOR=$'\x1f'
 
-header_for() {
-  case "$1" in
-    all) printf 'all  [⏎ jump  ^f named  ^x kill  ^k kill ad-hoc  ^c new  %s]' "$OPEN_KEYS_HINT" ;;
-    *)   printf 'named  [⏎ jump  ^f all  ^x kill  ^k kill ad-hoc  ^c new  %s]' "$OPEN_KEYS_HINT" ;;
-  esac
-}
-
-# emitted into fzf by the ctrl-f transform binding
-toggle_filter() {
-  local mode
-  if [ "$(read_filter)" = all ]; then mode=named; else mode=all; fi
-  printf '%s' "$mode" > "$FILTER_FILE"
-  printf 'reload(%s --rows)+change-header(%s)' "$0" "$(header_for "$mode")"
-}
+# One `task ls --json` row in, one record out: dormant, prio rank, updated_at,
+# id, pane, prio, tags, state, label, repos, snippet. Tabs and newlines would
+# break the tab-separated fzf row, so every field is flattened.
+readonly ROW_FIELDS_FILTER='
+def flat: tostring | gsub("[\t\n\r]"; " ");
+def row_label: ((.title // "") | flat) as $title | ((.ticket // "") | flat) as $ticket
+  | if $title == "" then (.id // "") elif $ticket == "" then $title else "\($ticket) \($title)" end;
+[(if .dormant then 1 else 0 end), ({high: 0, medium: 1, low: 2}[.prio // ""] // 3),
+ (.updated_at // 0), (.id // ""), (.pane // ""), (.prio // ""), ((.tags // []) | join(",")),
+ (.state // "idle"), row_label, ((.repos // []) | join("·")), (.snippet // "")]
+| map(flat) | join("\u001f")'
 
 state_rank() {
   case "$1" in
@@ -70,8 +92,6 @@ rel_age() {
   fi
 }
 
-live_panes() { "$TASK_TMUX" list-panes -a -F '#{pane_id}' 2>/dev/null || true; }
-
 # clip $1 to $2 chars (ellipsis) or pad to exactly $2 chars
 clip_pad() {
   local s="$1" w="$2"
@@ -82,60 +102,65 @@ clip_pad() {
   fi
 }
 
-# "<ticket> <title>" when the session has a title, else its name, else its
-# project. Tabs and newlines would break the tab-separated row.
-row_label() {
-  local f="$1" name="$2" project="$3" title ticket label
-  title="$("$JQ" -r '.title // ""' "$f")"
-  ticket="$("$JQ" -r '.ticket // ""' "$f")"
-  if [ -n "$title" ]; then
-    label="${ticket:+$ticket }$title"
-  else
-    label="${name:-$project}"
-  fi
-  label="${label//$'\t'/ }"; label="${label//$'\n'/ }"
-  printf '%s' "$label"
+# The normalized filter state "<prios>|<tags>", from one `task filter --get`.
+current_filter() {
+  "$TASK_BIN" filter --get || printf '%s\n' "$EMPTY_FILTER"
 }
 
-# Prints the sort keys and one picker row for a state file, tab-separated:
-# rank, updated_at, file, pane, display. Prints nothing if the filter hides it.
-format_row_with_sort_keys() {
-  local f="$1" mode; mode="$(read_filter)"
-  local pane state project name label prompt updated
-  pane="$("$JQ" -r '.pane // ""' "$f")"
-  state="$("$JQ" -r '.state // "idle"' "$f")"
-  project="$("$JQ" -r '.project // "?"' "$f")"
-  name="$("$JQ" -r '.name // ""' "$f")"
-  [ "$mode" = all ] || [ -n "$name" ] || return 0
-  label="$(row_label "$f" "$name" "$project")"
-  prompt="$("$JQ" -r '.prompt // ""' "$f")"
-  updated="$("$JQ" -r '.updated_at // 0' "$f")"
-  prompt="${prompt//$'\t'/ }"; prompt="${prompt//$'\n'/ }"
-  local snippet="${prompt:0:60}"
-  local rank; rank="$(state_rank "$state")"
-  local color; color="$(state_color "$state")"
-  local age; age="$(rel_age "$updated")"
-  printf '%s\t%s\t%s\t%s\t%s● %s %-10s %-62s %8s%s\n' \
-    "$rank" "$updated" "$f" "$pane" \
-    "$color" "$(clip_pad "$label" 32)" "$state" "$snippet" "$age" "$RST"
+# The visible part of a row: dot, prio letter, label, tags, state, repos,
+# snippet and age.
+row_display() {
+  local prio="$1" state="$2" label="$3" tags="$4" repos="$5" snippet="$6" updated="$7"
+  local letter="${prio:0:1}"
+  printf '%s●%s %s %s %s %s %s %s %*s' "$(state_color "$state")" "$RST" "${letter^^}" \
+    "$(clip_pad "$label" "$LABEL_WIDTH")" "$(clip_pad "$tags" "$TAGS_WIDTH")" \
+    "$(clip_pad "$state" "$STATE_WIDTH")" "$(clip_pad "$repos" "$REPOS_WIDTH")" \
+    "$(clip_pad "$snippet" "$SNIPPET_WIDTH")" "$AGE_WIDTH" "$(rel_age "$updated")"
 }
 
+# Reads the jq records; prints the rows the filter passes, each prefixed with
+# its sort keys: dormant, state rank (0 for every dormant row, so those sort by
+# prio then recency), prio rank, updated_at.
+format_rows() {
+  local filter="$1" dormant prio_rank updated id pane prio tags state label repos snippet rank
+  while IFS="$FIELD_SEPARATOR" read -r dormant prio_rank updated id pane prio tags state label repos snippet; do
+    filter_matches "$filter" "$prio" "$tags" "$state" || continue
+    rank=0
+    [ "$dormant" = 1 ] || rank="$(state_rank "$state")"
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$dormant" "$rank" "$prio_rank" "$updated" "$id" "$pane" \
+      "$(row_display "$prio" "$state" "$label" "$tags" "$repos" "$snippet" "$updated")"
+  done
+}
+
+# Picker rows "<id>\t<pane>\t<display>", from one `task ls --json` call.
 build_rows() {
-  [ -d "$STATE_DIR" ] || return 0
-  local live; live="$(live_panes)"
-  local f pane
-  for f in "$STATE_DIR"/*.json; do
-    [ -e "$f" ] || continue
-    pane="$("$JQ" -r '.pane // ""' "$f")"
-    if [ -z "$pane" ] || ! grep -qxF "$pane" <<<"$live"; then
-      rm -f "$f"
-      continue
-    fi
-    format_row_with_sort_keys "$f"
-  done | sort -t$'\t' -k1,1n -k2,2nr | cut -f3-
+  local filter rows
+  filter="$(current_filter)"
+  rows="$("$TASK_BIN" ls --json)" || return 1
+  [ -n "$rows" ] || return 0
+  "$JQ" -r "$ROW_FIELDS_FILTER" <<<"$rows" | format_rows "$filter" |
+    sort -t$'\t' -k1,1n -k2,2n -k3,3n -k4,4nr | cut -f5-
 }
 
-format_row() { format_row_with_sort_keys "$1" | cut -f3-; }
+# "ctrl-x" reads "ctrl-x done", "enter" reads "⏎ jump".
+key_hints() {
+  local hint key line=''
+  for hint in "${KEY_HINTS[@]}"; do
+    key="${hint%%:*}"
+    [ "$key" = enter ] && key='⏎'
+    line+="${line:+  }$key ${hint#*:}"
+  done
+  printf '%s\n' "$line"
+}
+
+# Line 1 names the filter, line 2 lists the keys.
+header_text() {
+  local filter prios tags
+  filter="$(current_filter)"
+  prios="${filter%%|*}"; tags="${filter#*|}"
+  printf 'filter: %s · %s\n' "${prios:-$FILTER_ANY}" "${tags:-$FILTER_ANY}"
+  key_hints
+}
 
 # stream the selected session's pane content; fzf kills this loop when the
 # cursor moves to another row, and --preview-window=follow tracks the bottom
@@ -146,6 +171,20 @@ watch_pane() {
     "$TASK_TMUX" capture-pane -pe -t "$pane" 2>/dev/null || { echo "Pane $pane is gone."; return 0; }
     sleep 1
   done
+}
+
+# A live row streams its pane; a dormant task shows its `task ls` record and
+# the manifest's repos with their worktrees.
+preview_row() {
+  local id="$1" pane="$2" manifest
+  if [ -n "$pane" ] || [ -z "$id" ]; then
+    watch_pane "$pane"
+    return
+  fi
+  "$TASK_BIN" ls --json | "$JQ" --arg id "$id" 'select(.id == $id)'
+  manifest="$(manifest_path "$id")"
+  [ -f "$manifest" ] || return 0
+  "$JQ" '.repos // {} | map_values({main, worktree})' "$manifest"
 }
 
 # A claude-new session owns its whole tmux session, so take that down; an ad-hoc
@@ -163,46 +202,6 @@ kill_target() {
   fi
 }
 
-# live panes of sessions that claude-new did not create
-unnamed_panes() {
-  [ -d "$STATE_DIR" ] || return 0
-  local live; live="$(live_panes)"
-  local f pane name
-  for f in "$STATE_DIR"/*.json; do
-    [ -e "$f" ] || continue
-    pane="$("$JQ" -r '.pane // ""' "$f")"
-    [ -n "$pane" ] || continue
-    grep -qxF "$pane" <<<"$live" || continue
-    name="$("$JQ" -r '.name // ""' "$f")"
-    [ -z "$name" ] || continue
-    printf '%s\n' "$pane"
-  done
-}
-
-# runs under fzf's execute, so it owns the terminal and can prompt
-kill_unnamed() {
-  local panes count
-  panes="$(unnamed_panes)"
-  count="$(grep -c . <<<"$panes" || true)"
-  if [ "$count" -eq 0 ]; then
-    echo "No ad-hoc sessions to kill."
-    sleep 1
-    return 0
-  fi
-  printf 'Kill %s ad-hoc session(s)? [y/N] ' "$count"
-  local answer=""
-  read -r answer || true
-  case "$answer" in
-    y|Y) ;;
-    *) return 0 ;;
-  esac
-  local pane
-  while read -r pane; do
-    [ -n "$pane" ] || continue
-    "$TASK_TMUX" kill-window -t "$pane" 2>/dev/null || true
-  done <<<"$panes"
-}
-
 jump() {
   local pane="$1"
   local sess
@@ -214,6 +213,16 @@ jump() {
   "$TASK_TMUX" switch-client -t "$sess"
   "$TASK_TMUX" select-window -t "$pane"
   "$TASK_TMUX" select-pane   -t "$pane"
+}
+
+# enter: jump to a live pane, else resume the dormant task.
+enter_row() {
+  local id="$1" pane="$2"
+  if [ -n "$pane" ]; then
+    jump "$pane"
+  elif [ -n "$id" ]; then
+    exec "$TASK_BIN" resume "$id"
+  fi
 }
 
 # The git toplevel of the directory $1, else the directory itself.
@@ -250,40 +259,136 @@ run_reporting_failure() {
   fi
 }
 
+# A task row opens through `task open`, whose repo chooser needs the terminal;
+# its stderr goes to /dev/null because, off a terminal, `task open` reports
+# failures in the tmux status line itself. An unregistered row opens at its
+# pane's cwd as before.
+open_row() {
+  local kind="$1" id="$2" pane="$3"
+  if [ -n "$id" ]; then
+    "$TASK_BIN" open "--$kind" "$id" 2>/dev/null || true
+  else
+    run_reporting_failure open_window "$kind" "$pane" || true
+  fi
+}
+
+# Succeeds for a task row; for an unregistered one says why nothing happens.
+require_task_row() {
+  [ -n "$1" ] && return 0
+  "$TASK_TMUX" display-message "$NOT_A_TASK_MESSAGE"
+  return 1
+}
+
+wait_for_key() {
+  local key
+  printf '%s' "$PRESS_ANY_KEY"
+  read -rsn1 key || true
+}
+
+# ctrl-x: `task done`, pausing when a worktree was kept; an unregistered row
+# is killed as before.
+done_row() {
+  local id="$1" pane="$2"
+  if [ -z "$id" ]; then
+    kill_target "$pane"
+    return 0
+  fi
+  "$TASK_BIN" done "$id" || wait_for_key
+}
+
+# alt-k: `task sweep`, pausing when it failed or skipped a task.
+sweep_tasks() {
+  local output status=0
+  output="$("$TASK_BIN" sweep 2>&1)" || status=$?
+  printf '%s\n' "$output"
+  if [ "$status" -ne 0 ] || grep -q "$SKIPPED_LINE_PATTERN" <<<"$output"; then
+    wait_for_key
+  fi
+}
+
+# Prints fzf's choice; prints nothing on esc or no match, and reports any other
+# fzf failure. Arguments are passed to fzf, stdin is its input.
+fzf_choice() {
+  local choice status=0
+  choice="$("$TASK_FZF" "$@")" || status=$?
+  case "$status" in
+    0 | "$FZF_NO_MATCH_STATUS") printf '%s\n' "$choice" ;;
+    "$FZF_INTERRUPTED_STATUS") ;;
+    *) printf 'fzf failed with status %s\n' "$status" >&2; return 1 ;;
+  esac
+}
+
+# alt-a: pick a sessionizer dir and `task add` it to the row's task.
+add_to_task() {
+  local id="$1" dir
+  require_task_row "$id" || return 0
+  dir="$(fzf_choice --prompt 'add repo> ' < <("$DIRS_BIN"))" || { wait_for_key; return 0; }
+  dir="$(head -n1 <<<"$dir")"
+  [ -n "$dir" ] || return 0
+  CLAUDE_TASK_ID="$id" "$TASK_BIN" add "$dir" || wait_for_key
+}
+
+task_title() {
+  "$TASK_BIN" ls --json | "$JQ" -r --arg id "$1" 'select(.id == $id) | .title // ""'
+}
+
+# alt-r: a prompt prefilled with the current title, then `task rename`.
+rename_task() {
+  local id="$1" title new_title
+  require_task_row "$id" || return 0
+  title="$(task_title "$id")"
+  new_title="$(fzf_choice --print-query --query "$title" --prompt 'title> ' < /dev/null)" ||
+    { wait_for_key; return 0; }
+  new_title="$(head -n1 <<<"$new_title")"
+  [ -n "$new_title" ] && [ "$new_title" != "$title" ] || return 0
+  "$TASK_BIN" rename "$id" "$new_title" || wait_for_key
+}
+
+# `task meta` / `task park` for a task row.
+meta_task() { require_task_row "$1" || return 0; "$TASK_BIN" meta "$1" || true; }
+park_task() { require_task_row "$1" || return 0; run_reporting_failure "$TASK_BIN" park "$1" || true; }
+
 usage() {
-  echo "usage: $(basename "$0") [--rows|--toggle|--format-row <file>|--open <shell|nvim|review> <pane>|--kill <pane>|--kill-unnamed|--watch <pane>|--jump <pane>]" >&2
+  echo "usage: $(basename "$0") [--rows|--header|--preview <id> <pane>|--enter <id> <pane>|--open <shell|nvim|review> <pane>|--open-row <kind> <id> <pane>|--meta <id>|--add <id>|--rename <id>|--park <id>|--done <id> <pane>|--sweep|--watch <pane>|--jump <pane>]" >&2
 }
 
 main() {
-  local sel
-  FILTER_FILE="$(mktemp -t claude-picker-filter)"
-  export CLAUDE_PICKER_FILTER="$FILTER_FILE"
-  trap 'rm -f "$FILTER_FILE"' EXIT
-  printf 'all' > "$FILTER_FILE"
-  sel="$(build_rows | fzf --ansi --delimiter '\t' --with-nth=3 --nth=-1 \
-      --preview "$0 --watch {2}" --preview-window 'right,50%,follow' \
-      --bind "ctrl-f:transform($0 --toggle)" \
-      --bind "ctrl-x:execute-silent($0 --kill {2})+reload($0 --rows)" \
-      --bind "ctrl-k:execute($0 --kill-unnamed)+reload($0 --rows)" \
-      --bind "ctrl-o:execute-silent($0 --open shell {2})" \
-      --bind "ctrl-v:execute-silent($0 --open nvim {2})" \
-      --bind "ctrl-r:execute-silent($0 --open review {2})" \
-      --bind "ctrl-c:become(rm -f '$FILTER_FILE'; $SCRIPT_DIR/claude-new)" \
-      --prompt 'claude> ' --header "$(header_for all)")" || exit 0
-  [ -n "$sel" ] || exit 0
-  local pane; pane="$(printf '%s' "$sel" | cut -f2)"
-  jump "$pane"
+  local self task reload
+  printf -v self '%q' "$0"
+  printf -v task '%q' "$TASK_BIN"
+  reload="reload($self --rows)"
+  build_rows | "$TASK_FZF" --ansi --delimiter '\t' --with-nth=3 \
+      --preview "$self --preview {1} {2}" --preview-window 'right,50%,follow' \
+      --bind "enter:become($self --enter {1} {2})" \
+      --bind "$KEY_CREATE:become($task create)" \
+      --bind "$KEY_META:execute($self --meta {1})+$reload" \
+      --bind "$KEY_FILTER:execute($task filter)+$reload+transform-header($self --header)" \
+      --bind "$KEY_OPEN_SHELL:execute($self --open-row shell {1} {2})" \
+      --bind "$KEY_OPEN_NVIM:execute($self --open-row nvim {1} {2})" \
+      --bind "$KEY_OPEN_REVIEW:execute($self --open-row review {1} {2})" \
+      --bind "$KEY_ADD:execute($self --add {1})+$reload" \
+      --bind "$KEY_RENAME:execute($self --rename {1})+$reload" \
+      --bind "$KEY_PARK:execute-silent($self --park {1})+$reload" \
+      --bind "$KEY_DONE:execute($self --done {1} {2})+$reload" \
+      --bind "$KEY_SWEEP:execute($self --sweep)+$reload" \
+      --prompt 'claude> ' --header "$(header_text)" || exit 0
 }
 
 case "${1:-}" in
-  --rows)    build_rows ;;
-  --format-row) format_row "${2:-}" ;;
-  --toggle)  toggle_filter ;;
-  --kill)    kill_target "${2:-}" ;;
-  --kill-unnamed) kill_unnamed ;;
-  --watch)   watch_pane "${2:-}" ;;
-  --open)    run_reporting_failure open_window "${2:-}" "${3:-}" ;;
-  --jump)    jump "${2:-}" ;;
-  --*)       usage; exit 2 ;;
-  *)         main ;;
+  --rows)     build_rows ;;
+  --header)   header_text ;;
+  --preview)  preview_row "${2:-}" "${3:-}" ;;
+  --enter)    enter_row "${2:-}" "${3:-}" ;;
+  --open)     run_reporting_failure open_window "${2:-}" "${3:-}" ;;
+  --open-row) open_row "${2:-}" "${3:-}" "${4:-}" ;;
+  --meta)     meta_task "${2:-}" ;;
+  --add)      add_to_task "${2:-}" ;;
+  --rename)   rename_task "${2:-}" ;;
+  --park)     park_task "${2:-}" ;;
+  --done)     done_row "${2:-}" "${3:-}" ;;
+  --sweep)    sweep_tasks ;;
+  --watch)    watch_pane "${2:-}" ;;
+  --jump)     jump "${2:-}" ;;
+  --*)        usage; exit 2 ;;
+  *)          main ;;
 esac
