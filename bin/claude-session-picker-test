@@ -160,6 +160,15 @@ add_row() {
       ephemeral: false} + ${extra:-{\}}" >> "$STUB_ROWS_FILE"
 }
 
+# write_manifest <id> <jq object merged in>: an active task manifest.
+write_manifest() {
+  mkdir -p "$CLAUDE_TASKS_DIR"
+  "$JQ" -n --arg id "$1" "{id: \$id, title: \"Manifest title\", ticket: \"PLAT-7\", prio: \"high\",
+    tags: [\"debug\"], parked: true, launch_dir: \"/l\", session_id: \"s\",
+    repos: {api: {main: \"/m\", worktree: \"/w\", start_commit: \"abc\"}}} + $2" \
+    > "$CLAUDE_TASKS_DIR/$1.json"
+}
+
 strip_ansi() { sed "s/${ESC}\\[[0-9;]*m//g"; }
 
 row_ids() { "$PICKER" --rows | cut -f1 | tr '\n' ' ' | sed 's/ $//'; }
@@ -332,10 +341,22 @@ test_add_runs_task_add_for_the_row() {
 
 test_rename_prefills_title() {
   reset_state
-  add_row t1 idle low 100 '{title: "Old"}'
-  STUB_FZF_CHOICE='New title' "$PICKER" --rename t1 < /dev/null
-  assert_contains '--query Old' "$(cat "$FZF_LOG")" 'rename prompt is prefilled with the title'
-  assert_contains 'rename t1 New title' "$(cat "$TASK_LOG")" 'typed title is passed to task rename'
+  write_manifest t-aaaaaa '{title: "Old"}'
+  STUB_FZF_CHOICE='New title' "$PICKER" --rename t-aaaaaa < /dev/null
+  assert_contains '--query Old' "$(cat "$FZF_LOG")" 'rename prompt is prefilled with the manifest title'
+  assert_contains 'rename t-aaaaaa New title' "$(cat "$TASK_LOG")" 'typed title is passed to task rename'
+  assert_not_contains 'ls' "$(cat "$TASK_LOG")" 'the title is read without task ls'
+}
+
+test_dormant_preview_reads_the_manifest_only() {
+  reset_state
+  write_manifest t-aaaaaa '{}'
+  local preview
+  preview="$("$PICKER" --preview t-aaaaaa '')"
+  assert_equal '' "$(cat "$TASK_LOG")" 'no task call (task ls archives and prunes)'
+  assert_equal '{"id":"t-aaaaaa","title":"Manifest title","ticket":"PLAT-7","prio":"high","tags":["debug"],"parked":true,"launch_dir":"/l","repos":{"api":{"main":"/m","worktree":"/w"}}}' \
+    "$("$JQ" -c . <<<"$preview")" 'one record: task fields and repos with their worktrees'
+  assert_equal '' "$("$PICKER" --preview '../t-aaaaaa' '' 2>/dev/null)" 'an invalid id reads nothing'
 }
 
 test_open_row_falls_back_to_pane_for_unregistered() {
@@ -465,6 +486,7 @@ run_suite() {
   test_open_row_falls_back_to_pane_for_unregistered
   test_add_runs_task_add_for_the_row
   test_rename_prefills_title
+  test_dormant_preview_reads_the_manifest_only
   test_open_reuses_existing_window
   test_open_creates_window_at_cwd
   test_open_review_delegates_to_review_script

@@ -87,6 +87,10 @@ map({id: (.id // ""), pane: (.pane // ""), prio: (.prio // ""), tags: (.tags // 
     (.prio | prio_rank), -.updated_at])
 | .[] | [.id, .pane, .prio, (.tags | join(",")), .state, display] | map(flat) | join("\u001f")'
 
+# What the preview of a dormant task shows from its manifest.
+readonly PREVIEW_FILTER='{id, title, ticket, prio, tags, parked, launch_dir,
+  repos: ((.repos // {}) | map_values({main, worktree}))}'
+
 # The normalized filter state "<prios>|<tags>", from one `task filter --get`.
 current_filter() {
   "$TASK_BIN" filter --get || printf '%s\n' "$EMPTY_FILTER"
@@ -139,18 +143,17 @@ watch_pane() {
   done
 }
 
-# A live row streams its pane; a dormant task shows its `task ls` record and
-# the manifest's repos with their worktrees.
+# A live row streams its pane; a dormant task shows its manifest's task fields
+# and repos with their worktrees. Read-only: `task ls` would archive and prune.
 preview_row() {
-  local id="$1" pane="$2" manifest
+  local id="$1" pane="$2"
   if [ -n "$pane" ] || [ -z "$id" ]; then
     watch_pane "$pane"
     return
   fi
-  "$TASK_BIN" ls --json | "$JQ" --arg id "$id" 'select(.id == $id)'
-  manifest="$(manifest_path "$id")"
-  [ -f "$manifest" ] || return 0
-  "$JQ" '.repos // {} | map_values({main, worktree})' "$manifest"
+  manifest_valid_id "$id" || return 0
+  [ -f "$(manifest_path "$id")" ] || return 0
+  manifest_get "$id" "$PREVIEW_FILTER"
 }
 
 # An unregistered claude never owns the tmux session it runs in (it may be a
@@ -287,8 +290,9 @@ add_to_task() {
   CLAUDE_TASK_ID="$id" "$TASK_BIN" add "$dir" || wait_for_key
 }
 
+# The task's title, read from its manifest; empty when it cannot be read.
 task_title() {
-  "$TASK_BIN" ls --json | "$JQ" -r --arg id "$1" 'select(.id == $id) | .title // ""'
+  manifest_get "$1" '.title // ""' 2>/dev/null || true
 }
 
 # alt-r: a prompt prefilled with the current title, then `task rename`.
