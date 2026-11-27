@@ -86,8 +86,10 @@ write_stubs() {
   cat > "$TASK_TMUX" <<'STUB'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$TMUX_LOG"
+if [ "${STUB_FAIL:-}" = "$1" ]; then exit 1; fi
 case "$1" in
   list-panes) printf '%s\n' "$LIVE_PANE" ;;
+  new-window) printf '%s\n' '@9' ;;
   list-windows) printf '%s\n' "$STUB_WINDOWS" ;;
   display-message)
     case "${*: -1}" in
@@ -161,9 +163,9 @@ test_open_reuses_existing_window() {
   reset_state
   local cwd="$TEST_ROOT/api-server"; mkdir -p "$cwd"
   write_session s1 '{}' "$cwd"
-  STUB_WINDOWS='api-server:sh' STUB_PANE_PATH="$TEST_ROOT" "$PICKER" --open shell "$LIVE_PANE"
+  STUB_WINDOWS='@5 api-server:sh' STUB_PANE_PATH="$TEST_ROOT" "$PICKER" --open shell "$LIVE_PANE"
   local log; log="$(cat "$TMUX_LOG")"
-  assert_contains 'select-window' "$log" 'existing window is selected'
+  assert_contains 'select-window -t @5' "$log" 'existing window is selected by id'
   assert_not_contains 'new-window' "$log" 'no second window is created'
   assert_contains "switch-client -t $STUB_SESSION" "$log" 'client switches to the pane session'
 }
@@ -172,7 +174,7 @@ test_open_creates_window_at_cwd() {
   reset_state
   local cwd="$TEST_ROOT/api-server"; mkdir -p "$cwd"
   write_session s1 '{}' "$cwd"
-  STUB_WINDOWS='other:sh' STUB_PANE_PATH="$TEST_ROOT" "$PICKER" --open nvim "$LIVE_PANE"
+  STUB_WINDOWS='@5 other:sh' STUB_PANE_PATH="$TEST_ROOT" "$PICKER" --open nvim "$LIVE_PANE"
   local log; log="$(cat "$TMUX_LOG")"
   assert_contains 'new-window' "$log" 'missing window is created'
   assert_contains "-c $cwd" "$log" 'new window opens at the resolved cwd'
@@ -199,6 +201,41 @@ test_open_review_passes_toplevel_for_subdirectory_cwd() {
   local toplevel; toplevel="$(cd "$repo" && pwd -P)"
   assert_equal "--session $STUB_SESSION --name api-server:review --focus $toplevel" \
     "$(cat "$REVIEW_LOG")" 'review receives the git toplevel of a subdirectory cwd'
+}
+
+# A '.' in the window name would be parsed as a pane separator in a name target.
+test_dotted_repo_name_selects_existing_window_by_id() {
+  reset_state
+  local cwd="$TEST_ROOT/foo.js"; mkdir -p "$cwd"
+  write_session s1 '{}' "$cwd"
+  STUB_WINDOWS=$'@4 other:sh\n@7 foo.js:sh' STUB_PANE_PATH="$TEST_ROOT" "$PICKER" --open shell "$LIVE_PANE"
+  local log; log="$(cat "$TMUX_LOG")"
+  assert_contains 'select-window -t @7' "$log" 'dotted repo: existing window selected by id'
+  assert_not_contains ':=' "$log" 'no name-based target is used'
+}
+
+test_dotted_repo_name_selects_new_window_by_id() {
+  reset_state
+  local cwd="$TEST_ROOT/foo.js"; mkdir -p "$cwd"
+  write_session s1 '{}' "$cwd"
+  STUB_WINDOWS='' STUB_PANE_PATH="$TEST_ROOT" "$PICKER" --open shell "$LIVE_PANE"
+  local log; log="$(cat "$TMUX_LOG")"
+  assert_contains '-n foo.js:sh' "$log" 'dotted repo: window name is kept'
+  assert_contains 'select-window -t @9' "$log" 'dotted repo: new window selected by id'
+  assert_not_contains ':=' "$log" 'no name-based target is used for a new window'
+}
+
+test_new_window_failure_names_new_window() {
+  reset_state
+  local cwd="$TEST_ROOT/api-server"; mkdir -p "$cwd"
+  write_session s1 '{}' "$cwd"
+  local status=0
+  STUB_FAIL=new-window STUB_WINDOWS='' STUB_PANE_PATH="$TEST_ROOT" \
+    "$PICKER" --open shell "$LIVE_PANE" 2>/dev/null || status=$?
+  assert_equal 1 "$status" 'failed new-window exits non-zero'
+  assert_contains 'display-message tmux new-window failed' "$(cat "$TMUX_LOG")" \
+    'reported reason names new-window'
+  assert_not_contains 'select-window' "$(cat "$TMUX_LOG")" 'no select-window after a failed new-window'
 }
 
 test_open_failure_is_shown_via_tmux_message() {
@@ -230,6 +267,9 @@ run_suite() {
   test_open_creates_window_at_cwd
   test_open_review_delegates_to_review_script
   test_open_review_passes_toplevel_for_subdirectory_cwd
+  test_dotted_repo_name_selects_existing_window_by_id
+  test_dotted_repo_name_selects_new_window_by_id
+  test_new_window_failure_names_new_window
   test_open_failure_is_shown_via_tmux_message
   test_unknown_option_prints_usage_and_exits_2
 }

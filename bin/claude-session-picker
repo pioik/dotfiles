@@ -233,22 +233,43 @@ toplevel_for() {
   printf '%s' "${toplevel:-$1}"
 }
 
-window_exists() {
-  "$TASK_TMUX" list-windows -t "$1" -F '#{window_name}' 2>/dev/null | grep -Fxq -- "$2"
+# Prints the id of the window named exactly $2 in session $1, else nothing.
+# Selecting by id matters: a '.' in a name target is read as a pane separator.
+find_window_id() {
+  local sess="$1" name="$2" windows window_id window_name
+  windows="$("$TASK_TMUX" list-windows -t "$sess" -F '#{window_id} #{window_name}')" || return 1
+  while read -r window_id window_name; do
+    if [ "$window_name" = "$name" ]; then
+      printf '%s' "$window_id"
+      return 0
+    fi
+  done <<<"$windows"
 }
 
+# Creates the window in the background and prints its id.
 create_window() {
   local kind="$1" sess="$2" name="$3" cwd="$4"
-  if [ "$kind" = nvim ]; then
-    "$TASK_TMUX" new-window -d -t "$sess:" -n "$name" -c "$cwd" 'nvim .'
-  else
-    "$TASK_TMUX" new-window -d -t "$sess:" -n "$name" -c "$cwd"
+  local -a command=()
+  [ "$kind" != nvim ] || command=('nvim .')
+  "$TASK_TMUX" new-window -d -P -F '#{window_id}' -t "$sess:" -n "$name" -c "$cwd" \
+    ${command[@]+"${command[@]}"}
+}
+
+# Finds or creates the window; prints its id.
+ensure_window() {
+  local kind="$1" sess="$2" name="$3" cwd="$4" window_id
+  window_id="$(find_window_id "$sess" "$name")" \
+    || { echo "tmux list-windows failed for session $sess" >&2; return 1; }
+  if [ -z "$window_id" ]; then
+    window_id="$(create_window "$kind" "$sess" "$name" "$cwd")" \
+      || { echo "tmux new-window failed for $name" >&2; return 1; }
   fi
+  printf '%s' "$window_id"
 }
 
 # Opens (or switches to) the window for $kind, at the directory Claude works in.
 open_window() {
-  local kind="$1" pane="$2" suffix sess fallback cwd toplevel name
+  local kind="$1" pane="$2" suffix sess fallback cwd toplevel name window_id
   suffix="$(window_suffix "$kind")" || { echo "Unknown kind: $kind" >&2; return 1; }
   sess="$("$TASK_TMUX" display-message -p -t "$pane" '#{session_name}' 2>/dev/null || true)"
   [ -n "$sess" ] || { echo "Pane $pane is gone." >&2; return 1; }
@@ -260,9 +281,11 @@ open_window() {
     bash "$REVIEW_WINDOWS_SCRIPT" --session "$sess" --name "$name" --focus "$toplevel"
     return
   fi
-  window_exists "$sess" "$name" || create_window "$kind" "$sess" "$name" "$cwd"
-  "$TASK_TMUX" switch-client -t "$sess"
-  "$TASK_TMUX" select-window -t "$sess:=$name"
+  window_id="$(ensure_window "$kind" "$sess" "$name" "$cwd")" || return 1
+  "$TASK_TMUX" switch-client -t "$sess" \
+    || { echo "tmux switch-client failed for session $sess" >&2; return 1; }
+  "$TASK_TMUX" select-window -t "$window_id" \
+    || { echo "tmux select-window failed for $name" >&2; return 1; }
 }
 
 # The fzf binding runs silently, so surface a failure in the tmux status line.
