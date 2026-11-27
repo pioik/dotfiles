@@ -218,6 +218,26 @@ test_row_columns() {
   assert_contains 'ago' "$display" 'age is shown'
 }
 
+test_long_label_is_clipped_with_ellipsis() {
+  reset_state
+  add_row t1 idle low 100 '{title: "abcdefghijklmnopqrstuvwxyz0123456789"}'
+  local empty_tags; empty_tags="$(printf '%14s' '')"
+  assert_starts_with "● L abcdefghijklmnopqrstuvwxyz01234… $empty_tags idle       " "$(row_display_of t1)" \
+    'a long label is cut to its width with an ellipsis; short fields are padded'
+}
+
+test_row_age_buckets() {
+  reset_state
+  add_row s idle low 970
+  add_row m idle low 880
+  add_row h idle low -6200
+  add_row d idle low -171800
+  add_row future idle low 2000
+  local ages
+  ages="$(CLAUDE_SESSIONS_NOW=1000 "$PICKER" --rows | cut -f3 | strip_ansi | grep -o '[0-9]*[smhd] ago$' | tr '\n' '|')"
+  assert_equal '0s ago|30s ago|2m ago|2h ago|2d ago|' "$ages" 'age buckets, newest first; the future reads 0s'
+}
+
 test_row_label_falls_back_to_title_then_id() {
   reset_state
   add_row t1 idle medium 100 '{title: "Only title"}'
@@ -429,6 +449,8 @@ run_suite() {
   test_filter_applied_to_rows
   test_task_bin_called_once_per_reload
   test_row_columns
+  test_long_label_is_clipped_with_ellipsis
+  test_row_age_buckets
   test_row_label_falls_back_to_title_then_id
   test_row_fields_are_id_pane_display
   test_header_shows_filter

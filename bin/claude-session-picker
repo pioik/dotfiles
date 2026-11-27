@@ -17,8 +17,6 @@ TASK_BIN="${TASK_BIN:-$SCRIPT_DIR/task}"
 TASK_FZF="${TASK_FZF:-fzf}"
 DIRS_BIN="${CREATE_DIRS_BIN:-$SCRIPT_DIR/sessionizer-dirs}"
 
-RED=$'\e[31m'; YEL=$'\e[33m'; BLU=$'\e[34m'; GRY=$'\e[90m'; RST=$'\e[0m'
-
 # One constant per key, so swapping a key is a one-line change.
 readonly KEY_CREATE='ctrl-c'
 readonly KEY_META='ctrl-t'
@@ -51,95 +49,63 @@ readonly FZF_INTERRUPTED_STATUS=130
 # Separates the jq record fields: unlike a tab, bash's read keeps empty fields.
 readonly FIELD_SEPARATOR=$'\x1f'
 
-# One `task ls --json` row in, one record out: dormant, prio rank, updated_at,
-# id, pane, prio, tags, state, label, repos, snippet. Tabs and newlines would
-# break the tab-separated fzf row, so every field is flattened.
-readonly ROW_FIELDS_FILTER='
+readonly ROW_COLORS_JSON='{"red": "\u001b[31m", "yellow": "\u001b[33m", "blue": "\u001b[34m",
+  "grey": "\u001b[90m", "reset": "\u001b[0m"}'
+readonly ROW_WIDTHS_JSON="{\"label\": $LABEL_WIDTH, \"tags\": $TAGS_WIDTH, \"state\": $STATE_WIDTH,
+  \"repos\": $REPOS_WIDTH, \"snippet\": $SNIPPET_WIDTH, \"age\": $AGE_WIDTH}"
+
+# All `task ls --json` rows in (slurped), one record per row out, in picker
+# order: id, pane, prio, tags, state, display. The order is dormant last, then
+# state rank (one rank for every dormant row, so those sort by prio then
+# recency), then prio H, M, L, then newest first. Tabs and newlines would break
+# the tab-separated fzf row, so every field is flattened. clip_pad cuts to the
+# width with an ellipsis, or pads to it.
+readonly ROWS_FILTER='
 def flat: tostring | gsub("[\t\n\r]"; " ");
-def row_label: ((.title // "") | flat) as $title | ((.ticket // "") | flat) as $ticket
-  | if $title == "" then (.id // "") elif $ticket == "" then $title else "\($ticket) \($title)" end;
-[(if .dormant then 1 else 0 end), ({high: 0, medium: 1, low: 2}[.prio // ""] // 3),
- (.updated_at // 0), (.id // ""), (.pane // ""), (.prio // ""), ((.tags // []) | join(",")),
- (.state // "idle"), row_label, ((.repos // []) | join("·")), (.snippet // "")]
-| map(flat) | join("\u001f")'
-
-state_rank() {
-  case "$1" in
-    needs-you) echo 0 ;;
-    your-turn) echo 1 ;;
-    working)   echo 2 ;;
-    idle)      echo 3 ;;
-    *)         echo 4 ;;
-  esac
-}
-
-state_color() {
-  case "$1" in
-    needs-you) printf '%s' "$RED" ;;
-    your-turn) printf '%s' "$YEL" ;;
-    working)   printf '%s' "$BLU" ;;
-    *)         printf '%s' "$GRY" ;;
-  esac
-}
-
-rel_age() {
-  local s=$(( NOW - $1 ))
-  (( s < 0 )) && s=0
-  if   (( s < 60 ));    then echo "${s}s ago"
-  elif (( s < 3600 ));  then echo "$(( s / 60 ))m ago"
-  elif (( s < 86400 )); then echo "$(( s / 3600 ))h ago"
-  else                       echo "$(( s / 86400 ))d ago"
-  fi
-}
-
-# clip $1 to $2 chars (ellipsis) or pad to exactly $2 chars
-clip_pad() {
-  local s="$1" w="$2"
-  if (( ${#s} > w )); then
-    printf '%s…' "${s:0:w-1}"
-  else
-    printf '%-*s' "$w" "$s"
-  fi
-}
+def clip_pad($width): if length > $width then .[0:$width - 1] + "…"
+  elif length < $width then . + (" " * ($width - length)) else . end;
+def left_pad($width): if length < $width then (" " * ($width - length)) + . else . end;
+def state_rank: {"needs-you": 0, "your-turn": 1, working: 2, idle: 3}[.] // 4;
+def state_color: {"needs-you": $colors.red, "your-turn": $colors.yellow, working: $colors.blue}[.]
+  // $colors.grey;
+def prio_rank: {high: 0, medium: 1, low: 2}[.] // 3;
+def age: ([$now - ., 0] | max) as $s
+  | if $s < 60 then "\($s)s" elif $s < 3600 then "\($s / 60 | floor)m"
+    elif $s < 86400 then "\($s / 3600 | floor)h" else "\($s / 86400 | floor)d" end
+  | . + " ago";
+def row_label: (.title | flat) as $title | (.ticket | flat) as $ticket
+  | if $title == "" then .id elif $ticket == "" then $title else "\($ticket) \($title)" end;
+def display: [(.state | state_color) + "●" + $colors.reset, (.prio[0:1] | ascii_upcase),
+    (row_label | flat | clip_pad($widths.label)), (.tags | join(",") | flat | clip_pad($widths.tags)),
+    (.state | flat | clip_pad($widths.state)), (.repos | join("·") | flat | clip_pad($widths.repos)),
+    (.snippet | flat | clip_pad($widths.snippet)), (.updated_at | age | left_pad($widths.age))]
+  | join(" ");
+map({id: (.id // ""), pane: (.pane // ""), prio: (.prio // ""), tags: (.tags // []),
+     state: (.state // "idle"), title: (.title // ""), ticket: (.ticket // ""), repos: (.repos // []),
+     snippet: (.snippet // ""), updated_at: (.updated_at // 0), dormant: (.dormant == true)})
+| sort_by([(if .dormant then 1 else 0 end), (if .dormant then 0 else (.state | state_rank) end),
+    (.prio | prio_rank), -.updated_at])
+| .[] | [.id, .pane, .prio, (.tags | join(",")), .state, display] | map(flat) | join("\u001f")'
 
 # The normalized filter state "<prios>|<tags>", from one `task filter --get`.
 current_filter() {
   "$TASK_BIN" filter --get || printf '%s\n' "$EMPTY_FILTER"
 }
 
-# The visible part of a row: dot, prio letter, label, tags, state, repos,
-# snippet and age.
-row_display() {
-  local prio="$1" state="$2" label="$3" tags="$4" repos="$5" snippet="$6" updated="$7"
-  local letter="${prio:0:1}"
-  printf '%s●%s %s %s %s %s %s %s %*s' "$(state_color "$state")" "$RST" "${letter^^}" \
-    "$(clip_pad "$label" "$LABEL_WIDTH")" "$(clip_pad "$tags" "$TAGS_WIDTH")" \
-    "$(clip_pad "$state" "$STATE_WIDTH")" "$(clip_pad "$repos" "$REPOS_WIDTH")" \
-    "$(clip_pad "$snippet" "$SNIPPET_WIDTH")" "$AGE_WIDTH" "$(rel_age "$updated")"
-}
-
-# Reads the jq records; prints the rows the filter passes, each prefixed with
-# its sort keys: dormant, state rank (0 for every dormant row, so those sort by
-# prio then recency), prio rank, updated_at.
-format_rows() {
-  local filter="$1" dormant prio_rank updated id pane prio tags state label repos snippet rank
-  while IFS="$FIELD_SEPARATOR" read -r dormant prio_rank updated id pane prio tags state label repos snippet; do
-    filter_matches "$filter" "$prio" "$tags" "$state" || continue
-    rank=0
-    [ "$dormant" = 1 ] || rank="$(state_rank "$state")"
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$dormant" "$rank" "$prio_rank" "$updated" "$id" "$pane" \
-      "$(row_display "$prio" "$state" "$label" "$tags" "$repos" "$snippet" "$updated")"
-  done
-}
-
-# Picker rows "<id>\t<pane>\t<display>", from one `task ls --json` call.
+# Picker rows "<id>\t<pane>\t<display>" that pass the filter, in order. A
+# reload forks a fixed number of processes whatever the row count: one
+# `task filter --get`, one `task ls --json` and one jq.
 build_rows() {
-  local filter rows
+  local filter rows records id pane prio tags state display
   filter="$(current_filter)"
   rows="$("$TASK_BIN" ls --json)" || return 1
   [ -n "$rows" ] || return 0
-  "$JQ" -r "$ROW_FIELDS_FILTER" <<<"$rows" | format_rows "$filter" |
-    sort -t$'\t' -k1,1n -k2,2n -k3,3n -k4,4nr | cut -f5-
+  records="$("$JQ" -rs --argjson now "$NOW" --argjson colors "$ROW_COLORS_JSON" \
+    --argjson widths "$ROW_WIDTHS_JSON" "$ROWS_FILTER" <<<"$rows")" || return 1
+  while IFS="$FIELD_SEPARATOR" read -r id pane prio tags state display; do
+    filter_matches "$filter" "$prio" "$tags" "$state" || continue
+    printf '%s\t%s\t%s\n' "$id" "$pane" "$display"
+  done <<<"$records"
 }
 
 # "ctrl-x" reads "ctrl-x done", "enter" reads "⏎ jump".
