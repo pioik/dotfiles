@@ -704,6 +704,10 @@ SNIPPET_MAX_LENGTH=60
 # A TASK_TMUX stub: logs each call's argv (one line, args joined by ' | ')
 # to $TMUX_LOG, answers list-panes with $STUB_LIVE_PANES and has-session
 # -t =<name> with success only for names listed in $STUB_SESSIONS.
+# display-message -p answers #{session_name} with $STUB_PANE_SESSION (failing,
+# like a gone pane, when unset) and #{pane_current_command} with
+# $STUB_PANE_COMMAND (default claude). A kill-* while $STUB_KILL_CHECK_FILE
+# exists also logs "manifest-active-at-kill".
 write_tmux_stub() {
   local stub="$TEST_ROOT/stubs/tmux"
   mkdir -p "${stub%/*}"
@@ -720,6 +724,16 @@ if [ "${joined%% *}" = 'has-session' ]; then
   for session in ${STUB_SESSIONS:-}; do [ "=$session" = "${@: -1}" ] && exit 0; done
   exit 1
 fi
+if [ "${joined%% *}" = 'display-message' ] && [ "$1" = '-p' ]; then
+  case "${@: -1}" in
+    *session_name*) [ -n "${STUB_PANE_SESSION+x}" ] || exit 1; printf '%s\n' "$STUB_PANE_SESSION" ;;
+    *pane_current_command*) printf '%s\n' "${STUB_PANE_COMMAND:-claude}" ;;
+  esac
+fi
+case "${joined%% *}" in
+  kill-*) [ -z "${STUB_KILL_CHECK_FILE:-}" ] || [ ! -e "$STUB_KILL_CHECK_FILE" ] ||
+    printf 'manifest-active-at-kill\n' >>"$TMUX_LOG" ;;
+esac
 exit 0
 STUB
   chmod +x "$stub"
@@ -736,7 +750,8 @@ reset_cli_state() {
   rm -rf "$CLAUDE_SESSIONS_DIR" "$TMUX_LOG"
   mkdir -p "$CLAUDE_SESSIONS_DIR"
   : >"$TMUX_LOG"
-  unset CLAUDE_TASK_ID TMUX_PANE STUB_LIVE_PANES STUB_SESSIONS
+  unset CLAUDE_TASK_ID TMUX_PANE STUB_LIVE_PANES STUB_SESSIONS STUB_PANE_SESSION STUB_PANE_COMMAND
+  unset STUB_KILL_CHECK_FILE
   write_tmux_stub
   FIXTURE_TOPLEVEL="$(git -C "$FIXTURE_MAIN" rev-parse --show-toplevel)"
 }
@@ -1533,7 +1548,7 @@ test_park_adhoc_kills_window() {
   id="$(make_adhoc "$TEST_SESSION_ID" work)"
   "$TASK_BIN" rename "$id" 'Keep me'
   write_state_file "$TEST_SESSION_ID" '%7' working
-  STUB_SESSIONS='work' STUB_LIVE_PANES='%7' "$TASK_BIN" park "$id"
+  STUB_SESSIONS='work' STUB_LIVE_PANES='%7' STUB_PANE_SESSION='work' "$TASK_BIN" park "$id"
   assert_equal 'kill-window | -t | %7' "$(grep '^kill-window ' "$TMUX_LOG")" 'kills only the claude pane window'
   assert_equal '0' "$(grep -c '^kill-session ' "$TMUX_LOG" || true)" "the user's own session survives"
   assert_equal 'true' "$(manifest_get "$id" .parked)" 'parked set'
@@ -1631,7 +1646,7 @@ test_parked_adhoc_task_survives_end() {
   local id
   id="$(make_adhoc "$TEST_SESSION_ID" work)"
   write_state_file "$TEST_SESSION_ID" '%7' working
-  STUB_SESSIONS='work' STUB_LIVE_PANES='%7' "$TASK_BIN" park "$id"
+  STUB_SESSIONS='work' STUB_LIVE_PANES='%7' STUB_PANE_SESSION='work' "$TASK_BIN" park "$id"
   assert_equal 'true|false' "$(manifest_get "$id" '"\(.parked)|\(.ephemeral)"')" 'parking keeps the task'
   "$TASK_BIN" _end "$TEST_SESSION_ID"
   assert_file "$CLAUDE_TASKS_DIR/$id.json" 'SessionEnd does not archive a parked ad hoc task'
@@ -1663,9 +1678,11 @@ test_done_archives_when_all_removed() {
   manifest_add_repo "$LIFECYCLE_ID" "$SECOND_REPO"
   local worktree result
   worktree="$(lease_via_cli "$LIFECYCLE_ID" api-server)"
-  result="$(STUB_SESSIONS="$LIFECYCLE_ID" run_task done "$LIFECYCLE_ID")"
+  result="$(STUB_SESSIONS="$LIFECYCLE_ID" STUB_KILL_CHECK_FILE="$CLAUDE_TASKS_DIR/$LIFECYCLE_ID.json" \
+    run_task done "$LIFECYCLE_ID")"
   assert_equal "0
 done $LIFECYCLE_ID" "$result" 'exits 0 and says done'
+  assert_equal '0' "$(grep -c '^manifest-active-at-kill' "$TMUX_LOG" || true)" 'archived before the kill'
   assert_no_file "$worktree" 'worktree removed'
   assert_equal '1' "$(registered_worktree_count)" 'registration removed'
   assert_file "$CLAUDE_TASKS_DIR/archive/$LIFECYCLE_ID.json" 'manifest archived'
@@ -1712,9 +1729,64 @@ test_done_adhoc_kills_window() {
   local id
   id="$(make_adhoc "$TEST_SESSION_ID" work)"
   write_state_file "$TEST_SESSION_ID" '%7' working
-  STUB_SESSIONS='work' STUB_LIVE_PANES='%7' "$TASK_BIN" done "$id" >/dev/null
+  STUB_SESSIONS='work' STUB_LIVE_PANES='%7' STUB_PANE_SESSION='work' \
+    STUB_KILL_CHECK_FILE="$CLAUDE_TASKS_DIR/$id.json" "$TASK_BIN" done "$id" >/dev/null
   assert_equal 'kill-window | -t | %7' "$(grep '^kill-' "$TMUX_LOG")" 'only the claude window killed'
+  assert_equal '0' "$(grep -c '^manifest-active-at-kill' "$TMUX_LOG" || true)" 'archived before the kill'
   assert_file "$CLAUDE_TASKS_DIR/archive/$id.json" 'manifest archived'
+}
+
+# park_stale_pane <pane-session> <pane-command>: parks an ad hoc task in
+# session "work" whose state file names live pane %7; prints the output.
+park_stale_pane() {
+  local id
+  id="$(make_adhoc "$TEST_SESSION_ID" work)"
+  write_state_file "$TEST_SESSION_ID" '%7' working
+  STUB_SESSIONS='work' STUB_LIVE_PANES='%7' STUB_PANE_SESSION="$1" STUB_PANE_COMMAND="$2" \
+    "$TASK_BIN" park "$id" 2>&1
+}
+
+test_kill_window_requires_claude_pane_of_the_task() {
+  reset_cli_state
+  local output
+  output="$(park_stale_pane other claude)"
+  assert_equal '0' "$(grep -c '^kill-' "$TMUX_LOG" || true)" 'a pane of another session is not killed'
+  assert_matches 'not killing pane %7: .*session other, not work' "$output" 'says why (session)'
+  reset_cli_state
+  output="$(park_stale_pane work zsh)"
+  assert_equal '0' "$(grep -c '^kill-' "$TMUX_LOG" || true)" 'a pane not running claude is not killed'
+  assert_matches 'not killing pane %7: .*runs zsh' "$output" 'says why (command)'
+  reset_cli_state
+  park_stale_pane work node >/dev/null
+  assert_equal 'kill-window | -t | %7' "$(grep '^kill-' "$TMUX_LOG")" 'claude running as node is killed'
+}
+
+test_done_glab_cannot_eat_the_remaining_repos() {
+  lifecycle_task_fixture
+  local frontend_worktree glab_eater="$TEST_ROOT/stubs/glab-stdin-eater"
+  printf '#!/usr/bin/env bash\ncat >/dev/null\nprintf "[]\\n"\n' >"$glab_eater"
+  chmod +x "$glab_eater"
+  add_second_clone "$LIFECYCLE_ID"
+  LEASED_PATH="$(lease_via_cli "$LIFECYCLE_ID" api-server)"
+  frontend_worktree="$(lease_via_cli "$LIFECYCLE_ID" frontend)"
+  push_fixture_branch
+  git -C "$FIXTURE_ORIGIN" branch -q -D "$FIXTURE_BRANCH"
+  assert_equal "1
+kept api-server $LEASED_PATH: unpushed" "$(TASK_GLAB="$glab_eater" run_task done "$LIFECYCLE_ID")" \
+    'glab ran for the first repo'
+  assert_no_file "$frontend_worktree" 'the next repo was still released'
+}
+
+test_done_keeps_dirty_worktree_without_start_commit() {
+  lifecycle_task_fixture
+  local worktree
+  worktree="$(lease_via_cli "$LIFECYCLE_ID" api-server)"
+  manifest_update "$LIFECYCLE_ID" 'del(.repos["api-server"].start_commit)'
+  printf 'precious\n' >"$worktree/notes.txt"
+  assert_equal "1
+kept api-server $worktree: dirty" "$(run_task done "$LIFECYCLE_ID")" 'an empty field does not shift the columns'
+  assert_equal "$worktree" "$(manifest_get "$LIFECYCLE_ID" '.repos["api-server"].worktree')" 'worktree still recorded'
+  assert_equal '2' "$(registered_worktree_count)" 'registration kept'
 }
 
 # sweep_task <id> <tags-json> [<session-id> <pane> <state>]
@@ -1735,10 +1807,12 @@ test_sweep_only_scratch_and_inactive() {
   sweep_task t-dddddd '["scratch"]'
   sweep_task t-eeeeee '["debug"]' sess-e '%5' idle
   sweep_task t-ffffff '["ops","scratch"]' sess-f '%6' idle
+  sweep_task t-abcdef '["scratch"]' sess-p '%4' working
+  manifest_set t-abcdef .parked true
   write_state_file sess-loose '%9' idle
   worktree="$(lease_via_cli t-ffffff api-server)"
   printf 'precious\n' >"$worktree/notes.txt"
-  result="$(STUB_LIVE_PANES='%1 %2 %3 %5 %6 %9' run_task sweep)"
+  result="$(STUB_LIVE_PANES='%1 %2 %3 %4 %5 %6 %9' run_task sweep)"
   assert_equal "0
 swept t-aaaaaa
 swept t-bbbbbb
@@ -1748,11 +1822,11 @@ swept 3, skipped 1" "$result" 'one line per candidate and a count; exit 0 despit
   for id in t-aaaaaa t-bbbbbb t-dddddd; do
     assert_file "$CLAUDE_TASKS_DIR/archive/$id.json" "$id archived"
   done
-  for id in t-cccccc t-eeeeee t-ffffff; do
+  for id in t-abcdef t-cccccc t-eeeeee t-ffffff; do
     assert_file "$CLAUDE_TASKS_DIR/$id.json" "$id still active"
   done
   assert_equal 'precious' "$(cat "$worktree/notes.txt")" 'skipped work untouched'
-  assert_equal 'swept 0, skipped 1' "$(STUB_LIVE_PANES='%3 %5 %6' run_task sweep | tail -n 1)" \
+  assert_equal 'swept 0, skipped 1' "$(STUB_LIVE_PANES='%3 %4 %5 %6' run_task sweep | tail -n 1)" \
     'a second sweep still reports the kept task'
 }
 
@@ -1867,6 +1941,9 @@ TEST_FUNCTIONS=(
   test_done_keeps_worktree_when_fetch_fails
   test_done_prunes_missing_worktree_dir
   test_done_adhoc_kills_window
+  test_kill_window_requires_claude_pane_of_the_task
+  test_done_glab_cannot_eat_the_remaining_repos
+  test_done_keeps_dirty_worktree_without_start_commit
   test_sweep_only_scratch_and_inactive
 )
 

@@ -17,6 +17,11 @@ FETCH_FAILED_REASON='fetch failed'
 SWEEP_TAG='scratch'
 # The task ls states a scratch task may be swept in (besides dormant).
 SWEEP_STATES='["idle", "your-turn"]'
+# Process names tmux reports for a pane running Claude Code.
+CLAUDE_PANE_COMMANDS=(claude node)
+# Joins manifest fields into one line. Unlike a tab it is not IFS
+# whitespace, so read keeps empty fields in place.
+FIELD_SEPARATOR=$'\x1f'
 
 # "=<name>" makes tmux match the session name exactly, never by prefix.
 exact_session() {
@@ -36,44 +41,95 @@ task_live_pane() {
   fi
 }
 
-# Kills the task's tmux session when it owns it, else only its claude window.
-# Nothing left to kill is not an error.
-kill_task() {
-  local id="$1" session pane
-  if [ "$(manifest_get "$id" '.owns_tmux_session')" = 'true' ]; then
-    session="$(manifest_get "$id" '.tmux_session // empty')" || return 1
-    [ -n "$session" ] || return 0
-    "$TASK_TMUX" has-session -t "$(exact_session "$session")" 2>/dev/null || return 0
-    "$TASK_TMUX" kill-session -t "$(exact_session "$session")"
-    return
-  fi
-  pane="$(task_live_pane "$id")" || return 1
-  [ -z "$pane" ] || "$TASK_TMUX" kill-window -t "$pane"
+# is_claude_command <command>: true for a process name Claude Code runs as.
+is_claude_command() {
+  local command
+  for command in "${CLAUDE_PANE_COMMANDS[@]}"; do
+    [ "$1" = "$command" ] && return 0
+  done
+  return 1
 }
 
-# The manifest is written before the kill: run from inside the task's own
-# session, the kill ends this very process. Parking means "keep this", so an
-# ad hoc task stops being ephemeral and survives its SessionEnd.
+# pane_is_the_tasks_claude <pane> <tmux-session>: state files survive tmux
+# restarts, which renumber panes, so a recorded pane id may now be someone
+# else's. Silent when the pane is in <tmux-session> and runs Claude; else
+# prints why not and returns 1.
+pane_is_the_tasks_claude() {
+  local pane="$1" expected_session="$2" pane_session pane_command
+  if ! pane_session="$("$TASK_TMUX" display-message -p -t "$pane" '#{session_name}' 2>/dev/null)" ||
+    ! pane_command="$("$TASK_TMUX" display-message -p -t "$pane" '#{pane_current_command}' 2>/dev/null)"; then
+    printf 'tmux cannot describe it\n'
+    return 1
+  fi
+  if [ "$pane_session" != "$expected_session" ]; then
+    printf 'it is in session %s, not %s\n' "$pane_session" "$expected_session"
+    return 1
+  fi
+  if ! is_claude_command "$pane_command"; then
+    printf 'it runs %s, not %s\n' "$pane_command" "${CLAUDE_PANE_COMMANDS[*]}"
+    return 1
+  fi
+}
+
+# kill_target <id>: what killing the task means right now, as
+# "session<US><exact-name>" when it owns a live tmux session, else
+# "window<US><pane>" for its verified claude pane, else nothing. Resolved
+# while the manifest is still active, so the kill can come after the archive.
+kill_target() {
+  local id="$1" session pane reason
+  session="$(manifest_get "$id" '.tmux_session // empty')" || return 1
+  if [ "$(manifest_get "$id" '.owns_tmux_session')" = 'true' ]; then
+    [ -n "$session" ] || return 0
+    "$TASK_TMUX" has-session -t "$(exact_session "$session")" 2>/dev/null || return 0
+    printf 'session%s%s\n' "$FIELD_SEPARATOR" "$(exact_session "$session")"
+    return 0
+  fi
+  pane="$(task_live_pane "$id")" || return 1
+  [ -n "$pane" ] || return 0
+  if ! reason="$(pane_is_the_tasks_claude "$pane" "$session")"; then
+    printf 'task: not killing pane %s: %s\n' "$pane" "$reason" >&2
+    return 0
+  fi
+  printf 'window%s%s\n' "$FIELD_SEPARATOR" "$pane"
+}
+
+# kill_resolved <kill-target>: kills what kill_target resolved (nothing for "").
+kill_resolved() {
+  local kind target
+  [ -n "$1" ] || return 0
+  IFS="$FIELD_SEPARATOR" read -r kind target <<<"$1"
+  case "$kind" in
+    session) "$TASK_TMUX" kill-session -t "$target" ;;
+    window) "$TASK_TMUX" kill-window -t "$target" ;;
+    *) printf 'task: unknown kill target: %s\n' "$1" >&2; return 1 ;;
+  esac
+}
+
+# The kill target is resolved first and the manifest written before the
+# kill: run from inside the task's own session, the kill ends this very
+# process. Parking means "keep this", so an ad hoc task stops being ephemeral
+# and survives its SessionEnd.
 cmd_park() {
   require_arg_count 1 1 "$#"
-  local id="$1"
+  local id="$1" target
   manifest_valid_id "$id" || exit 1
+  target="$(kill_target "$id")" || exit 1
   manifest_update "$id" '.parked = true | .ephemeral = false' || exit 1
-  kill_task "$id" || die "could not kill the tmux session or window of $id"
+  kill_resolved "$target" || die "could not kill the tmux session or window of $id"
 }
 
 # --- resume ----------------------------------------------------------------------
 
 RESUME_REPO_FILTER="$JQ_REPO_KEYS"'
   . as $task | repo_keys[] as $key | $task.repos[$key]
-  | [(if $key == $task.primary then "primary" else "other" end), .main, (.worktree // "")] | @tsv'
+  | [(if $key == $task.primary then "primary" else "other" end), .main, (.worktree // "")] | join($sep)'
 
 # resume_add_dirs <id> <launch-dir>: one dir per line, per the spec: every
 # non-primary repo's worktree (when it exists) else its main checkout, plus
 # the primary's worktree when it exists. The launch dir is never repeated.
 resume_add_dirs() {
   local id="$1" launch_dir="$2" role main worktree dir
-  while IFS=$'\t' read -r role main worktree; do
+  while IFS="$FIELD_SEPARATOR" read -r role main worktree; do
     dir=''
     if [ -n "$worktree" ] && [ -d "$worktree" ]; then
       dir="$worktree"
@@ -81,7 +137,7 @@ resume_add_dirs() {
       dir="$main"
     fi
     [ -z "$dir" ] || [ "$dir" = "$launch_dir" ] || printf '%s\n' "$dir"
-  done < <(manifest_query "$id" "$RESUME_REPO_FILTER")
+  done < <(manifest_query "$id" "$RESUME_REPO_FILTER" --arg sep "$FIELD_SEPARATOR")
 }
 
 # resume_command <id> <session-id> [<dir>...]: resumes the conversation, falls
@@ -138,7 +194,7 @@ cmd_resume() {
 
 DONE_REPO_FILTER="$JQ_REPO_KEYS"'
   . as $task | repo_keys[] as $key | $task.repos[$key] | select(.worktree != null)
-  | [$key, .main, .worktree, (.start_commit // "")] | @tsv'
+  | [$key, (.start_commit // ""), .main, .worktree] | join($sep)'
 
 # Records that the repo's worktree is gone.
 forget_worktree() {
@@ -177,36 +233,42 @@ release_worktree() {
 # Releases every worktree of the task; returns 1 when any was kept.
 release_worktrees() {
   local id="$1" key main worktree start kept=0 lines
-  lines="$(manifest_query "$id" "$DONE_REPO_FILTER")" || return 1
-  while IFS=$'\t' read -r key main worktree start; do
+  lines="$(manifest_query "$id" "$DONE_REPO_FILTER" --arg sep "$FIELD_SEPARATOR")" || return 1
+  # The list is read on fd 3 and each release gets no stdin, so a child
+  # (git, glab) cannot swallow the remaining repos.
+  while IFS="$FIELD_SEPARATOR" read -r -u 3 key start main worktree; do
     [ -n "$key" ] || continue
-    release_worktree "$id" "$key" "$main" "$worktree" "$start" || kept=1
-  done <<<"$lines"
+    release_worktree "$id" "$key" "$main" "$worktree" "$start" </dev/null || kept=1
+  done 3<<<"$lines"
   return "$kept"
 }
 
-# The manifest is archived before the kill: run from inside the task's own
-# session (or a picker popup on it), the kill ends this very process.
+# The kill target is resolved first and the manifest archived before the
+# kill: run from inside the task's own session (or a picker popup on it), the
+# kill ends this very process, and killing an ephemeral task's claude fires
+# SessionEnd, which would archive it first.
 cmd_done() {
   require_arg_count 1 1 "$#"
-  local id="$1"
+  local id="$1" target
   manifest_valid_id "$id" || exit 1
   [ -f "$(manifest_path "$id")" ] || die "task $id not found"
   release_worktrees "$id" || exit 1
-  kill_task "$id" || die "could not kill the tmux session or window of $id"
+  target="$(kill_target "$id")" || exit 1
   manifest_archive "$id" || exit 1
+  kill_resolved "$target" || die "archived $id, but could not kill its tmux session or window"
   printf 'done %s\n' "$id"
 }
 
 # --- sweep -----------------------------------------------------------------------
 
-# The ids of scratch tasks that are idle, your-turn or dormant.
+# The ids of scratch tasks with no live claude pane, or one that is idle or
+# your-turn. A parked task whose claude still works is never swept.
 sweep_candidates() {
   local rows
   rows="$(ls_json)" || return 1
   [ -n "$rows" ] || return 0
   "$JQ" -r --arg tag "$SWEEP_TAG" --argjson states "$SWEEP_STATES" \
-    'select(.id != "" and (.tags | index($tag)) and (.dormant or (.state as $s | $states | index($s))))
+    'select(.id != "" and (.tags | index($tag)) and (.pane == "" or (.state as $s | $states | index($s))))
      | .id' <<<"$rows"
 }
 
