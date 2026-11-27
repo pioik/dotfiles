@@ -91,6 +91,13 @@ test_prompt_fallback_title() {
   assert_equal 'prompt' "$(state_field .title_source)" 'fallback source is prompt'
 }
 
+test_fallback_title_is_single_line() {
+  reset_state
+  submit_prompt "$(printf '  fix\tthe\r\n\nbug   now  ')"
+  assert_equal 'fix the bug now' "$(state_field .title)" \
+    'fallback title collapses whitespace and trims'
+}
+
 test_fallback_never_overwrites_claude_title() {
   reset_state
   submit_prompt 'first' 'Fix poll'
@@ -148,6 +155,7 @@ run_suite() {
   test_session_title_on_session_start
   test_session_start_without_title_records_none
   test_prompt_fallback_title
+  test_fallback_title_is_single_line
   test_fallback_never_overwrites_claude_title
   test_claude_title_overwrites_fallback_and_older_claude_title
   test_prompt_fallback_keeps_first_prompt_title

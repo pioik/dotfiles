@@ -20,6 +20,15 @@ build_ticket_regex() {
   printf '(^|[^A-Za-z0-9])((%s)-[0-9]+)([^A-Za-z0-9]|$)' "$projects"
 }
 
+# Collapses runs of whitespace (newlines, tabs, CRs, spaces) to single spaces
+# and trims the ends, so a title is always one line.
+collapse_whitespace() {
+  local collapsed
+  collapsed="$(printf '%s' "$1" | tr -s '[:space:]' ' ')"
+  collapsed="${collapsed# }"
+  printf '%s' "${collapsed% }"
+}
+
 # Prints the first ticket key in $1, or nothing.
 extract_ticket() {
   local regex
@@ -77,8 +86,9 @@ if [ -n "$session_title" ]; then
   title="$session_title"
   title_source="claude"
 elif [ -n "$prompt" ]; then
-  title="${prompt:0:$FALLBACK_TITLE_LENGTH}"
-  title_source="prompt"
+  title="$(collapse_whitespace "$prompt")"
+  title="${title:0:$FALLBACK_TITLE_LENGTH}"
+  if [ -n "$title" ]; then title_source="prompt"; fi
 fi
 ticket="$(extract_ticket "$prompt")"
 message=""
