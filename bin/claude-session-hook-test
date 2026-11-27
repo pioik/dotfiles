@@ -1,0 +1,162 @@
+#!/usr/bin/env bash
+# claude-session-hook-test: feeds hook JSON to bin/claude-session-hook against a
+# throwaway session-state directory, so the suite never touches the real one and
+# needs no running tmux server.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+HOOK="$SCRIPT_DIR/claude-session-hook"
+JQ="${JQ:-/usr/bin/jq}"
+
+TEST_ROOT="$(mktemp -d)"
+trap 'rm -rf "$TEST_ROOT"' EXIT
+
+export CLAUDE_SESSIONS_DIR="$TEST_ROOT/sessions"
+# The real session's environment must not leak into the state files.
+unset CLAUDE_PROJECT_DIR CLAUDE_SESSION_NAME TMUX_PANE
+
+SESSION_ID="claude-test"
+FALLBACK_TITLE_LENGTH=60
+
+failures=0
+checks=0
+
+assert_equal() {
+  local expected="$1" actual="$2" label="$3"
+  checks=$((checks + 1))
+  if [ "$expected" = "$actual" ]; then
+    printf '  ok   %s\n' "$label"
+  else
+    printf '  FAIL %s\n         expected: %s\n         actual:   %s\n' \
+      "$label" "$expected" "$actual"
+    failures=$((failures + 1))
+  fi
+}
+
+reset_state() {
+  rm -rf "$CLAUDE_SESSIONS_DIR"
+  mkdir -p "$CLAUDE_SESSIONS_DIR"
+}
+
+# Reads a jq filter from the session's state file; absent fields print "absent".
+state_field() {
+  "$JQ" -r "$1 // \"absent\"" "$CLAUDE_SESSIONS_DIR/$SESSION_ID.json"
+}
+
+# Sends a UserPromptSubmit event; an optional second argument is session_title.
+submit_prompt() {
+  local prompt="$1" session_title="${2:-}"
+  "$JQ" -n --arg sid "$SESSION_ID" --arg prompt "$prompt" \
+    --arg title "$session_title" \
+    '{hook_event_name: "UserPromptSubmit", session_id: $sid, prompt: $prompt}
+     | (if $title != "" then .session_title = $title else . end)' \
+    | "$HOOK"
+}
+
+start_session() {
+  local session_title="${1:-}"
+  "$JQ" -n --arg sid "$SESSION_ID" --arg title "$session_title" \
+    '{hook_event_name: "SessionStart", session_id: $sid}
+     | (if $title != "" then .session_title = $title else . end)' \
+    | "$HOOK"
+}
+
+test_session_title_is_recorded() {
+  reset_state
+  submit_prompt 'please help' 'Fix poll'
+  assert_equal 'Fix poll' "$(state_field .title)" 'session_title becomes the title'
+  assert_equal 'claude' "$(state_field .title_source)" 'session_title source is claude'
+}
+
+test_session_title_on_session_start() {
+  reset_state
+  start_session 'Named at start'
+  assert_equal 'Named at start' "$(state_field .title)" 'SessionStart records session_title'
+  assert_equal 'claude' "$(state_field .title_source)" 'SessionStart source is claude'
+}
+
+test_session_start_without_title_records_none() {
+  reset_state
+  start_session
+  assert_equal 'absent' "$(state_field .title)" 'SessionStart without title leaves none'
+}
+
+test_prompt_fallback_title() {
+  reset_state
+  local prompt
+  prompt="$(printf 'abcdefghij%.0s' 1 2 3 4 5 6 7 8)"
+  submit_prompt "$prompt"
+  assert_equal "${prompt:0:$FALLBACK_TITLE_LENGTH}" "$(state_field .title)" \
+    'fallback title is the first 60 prompt chars'
+  assert_equal 'prompt' "$(state_field .title_source)" 'fallback source is prompt'
+}
+
+test_fallback_never_overwrites_claude_title() {
+  reset_state
+  submit_prompt 'first' 'Fix poll'
+  submit_prompt 'a later prompt without a title'
+  assert_equal 'Fix poll' "$(state_field .title)" 'claude title survives a fallback prompt'
+  assert_equal 'claude' "$(state_field .title_source)" 'source stays claude'
+}
+
+test_claude_title_overwrites_fallback_and_older_claude_title() {
+  reset_state
+  submit_prompt 'plain prompt'
+  submit_prompt 'next' 'First name'
+  assert_equal 'First name' "$(state_field .title)" 'claude title replaces fallback'
+  submit_prompt 'again' 'Renamed'
+  assert_equal 'Renamed' "$(state_field .title)" 'a rename replaces the claude title'
+}
+
+test_prompt_fallback_keeps_first_prompt_title() {
+  reset_state
+  submit_prompt 'first prompt'
+  submit_prompt 'second prompt'
+  assert_equal 'first prompt' "$(state_field .title)" 'existing fallback title is kept'
+}
+
+test_ticket_extracted_once() {
+  reset_state
+  submit_prompt 'look at PLAT-123 and DATA-9'
+  assert_equal 'PLAT-123' "$(state_field .ticket)" 'first ticket key wins'
+  submit_prompt 'now CN-4'
+  assert_equal 'PLAT-123' "$(state_field .ticket)" 'ticket never changes once set'
+}
+
+test_no_ticket_for_lowercase() {
+  reset_state
+  submit_prompt 'plat-123'
+  assert_equal 'absent' "$(state_field .ticket)" 'lowercase key is not a ticket'
+}
+
+test_ignores_non_ticket_tokens() {
+  reset_state
+  submit_prompt 'fix the UTF-8 export, see SHA-256 and CVE-2024-1 for PLAT-12'
+  assert_equal 'PLAT-12' "$(state_field .ticket)" 'only known projects count'
+}
+
+test_ticket_needs_word_boundary() {
+  reset_state
+  submit_prompt 'XPLAT-12'
+  assert_equal 'absent' "$(state_field .ticket)" 'prefix glued to the key is rejected'
+  submit_prompt 'PLAT-12x'
+  assert_equal 'absent' "$(state_field .ticket)" 'suffix glued to the key is rejected'
+}
+
+run_suite() {
+  test_session_title_is_recorded
+  test_session_title_on_session_start
+  test_session_start_without_title_records_none
+  test_prompt_fallback_title
+  test_fallback_never_overwrites_claude_title
+  test_claude_title_overwrites_fallback_and_older_claude_title
+  test_prompt_fallback_keeps_first_prompt_title
+  test_ticket_extracted_once
+  test_no_ticket_for_lowercase
+  test_ignores_non_ticket_tokens
+  test_ticket_needs_word_boundary
+}
+
+run_suite
+printf '\n%d checks, %d failures\n' "$checks" "$failures"
+[ "$failures" -eq 0 ]

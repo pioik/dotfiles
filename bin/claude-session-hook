@@ -9,6 +9,27 @@ set -euo pipefail
 STATE_DIR="${CLAUDE_SESSIONS_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/claude-sessions}"
 JQ="${JQ:-/usr/bin/jq}"
 
+FALLBACK_TITLE_LENGTH=60
+TICKET_PROJECTS=(PLAT CN DATA EX AN PROD)
+
+# Matches a Jira key made of a known project, delimited by non-alphanumerics so
+# tokens like XPLAT-1, PLAT-1x, UTF-8 or SHA-256 are rejected. Group 2 is the key.
+build_ticket_regex() {
+  local projects
+  projects="$(IFS='|'; printf '%s' "${TICKET_PROJECTS[*]}")"
+  printf '(^|[^A-Za-z0-9])((%s)-[0-9]+)([^A-Za-z0-9]|$)' "$projects"
+}
+
+# Prints the first ticket key in $1, or nothing.
+extract_ticket() {
+  local regex
+  regex="$(build_ticket_regex)"
+  if [[ "$1" =~ $regex ]]; then
+    printf '%s' "${BASH_REMATCH[2]}"
+  fi
+  return 0
+}
+
 input="$(cat)"
 event="$(printf '%s' "$input" | "$JQ" -r '.hook_event_name // ""')"
 sid="$(printf '%s' "$input" | "$JQ" -r '.session_id // ""')"
@@ -48,6 +69,18 @@ prompt=""
 if [ "$event" = "UserPromptSubmit" ]; then
   prompt="$(printf '%s' "$input" | "$JQ" -r '.prompt // ""')"
 fi
+# Claude passes session_title only for a custom title (--name, /rename).
+title=""
+title_source=""
+session_title="$(printf '%s' "$input" | "$JQ" -r '.session_title // ""')"
+if [ -n "$session_title" ]; then
+  title="$session_title"
+  title_source="claude"
+elif [ -n "$prompt" ]; then
+  title="${prompt:0:$FALLBACK_TITLE_LENGTH}"
+  title_source="prompt"
+fi
+ticket="$(extract_ticket "$prompt")"
 message=""
 if [ "$event" = "Notification" ]; then
   message="$(printf '%s' "$input" | "$JQ" -r '.message // ""')"
@@ -75,6 +108,9 @@ printf '%s' "$base" | "$JQ" \
   --arg event "$event" \
   --arg prompt "$prompt" \
   --arg message "$message" \
+  --arg title "$title" \
+  --arg title_source "$title_source" \
+  --arg ticket "$ticket" \
   --argjson now "$now" \
   '
   .session_id = $sid
@@ -85,5 +121,9 @@ printf '%s' "$base" | "$JQ" \
   | (if $project != "" then .project = $project else . end)
   | (if $pane != "" then .pane = $pane else . end)
   | (if $event == "UserPromptSubmit" then .prompt = $prompt else . end)
+  | (if $title_source == "claude"
+       or ($title_source == "prompt" and (.title_source // "") == "")
+     then .title = $title | .title_source = $title_source else . end)
+  | (if $ticket != "" and (.ticket // "") == "" then .ticket = $ticket else . end)
   | (if $event == "Notification" then .message = $message else . end)
   ' > "$file.tmp.$$" && mv "$file.tmp.$$" "$file"
