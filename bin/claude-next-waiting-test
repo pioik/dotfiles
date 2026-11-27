@@ -1,0 +1,165 @@
+#!/usr/bin/env bash
+# claude-next-waiting-test: exercises bin/claude-next-waiting against a
+# throwaway session-state directory with stub tmux and picker scripts, so the
+# suite needs no tmux server and never touches the real state.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+NEXT_WAITING="$SCRIPT_DIR/claude-next-waiting"
+JQ="${JQ:-/usr/bin/jq}"
+
+TEST_ROOT="$(mktemp -d)"
+trap 'rm -rf "$TEST_ROOT"' EXIT
+
+readonly TMUX_LOG="$TEST_ROOT/tmux.log"
+readonly PICKER_LOG="$TEST_ROOT/picker.log"
+
+export CLAUDE_SESSIONS_DIR="$TEST_ROOT/sessions"
+export TASK_TMUX="$TEST_ROOT/stub-tmux"
+export CLAUDE_PICKER="$TEST_ROOT/stub-picker"
+
+failures=0
+checks=0
+
+assert_equal() {
+  local expected="$1" actual="$2" label="$3"
+  checks=$((checks + 1))
+  if [ "$expected" = "$actual" ]; then
+    printf '  ok   %s\n' "$label"
+  else
+    printf '  FAIL %s\n         expected: %s\n         actual:   %s\n' \
+      "$label" "$expected" "$actual"
+    failures=$((failures + 1))
+  fi
+}
+
+assert_contains() {
+  local needle="$1" haystack="$2" label="$3"
+  checks=$((checks + 1))
+  if [[ "$haystack" == *"$needle"* ]]; then
+    printf '  ok   %s\n' "$label"
+  else
+    printf '  FAIL %s\n         expected to contain: %s\n         actual:              %s\n' \
+      "$label" "$needle" "$haystack"
+    failures=$((failures + 1))
+  fi
+}
+
+reset_state() {
+  rm -rf "$CLAUDE_SESSIONS_DIR"
+  mkdir -p "$CLAUDE_SESSIONS_DIR"
+  : > "$TMUX_LOG"
+  : > "$PICKER_LOG"
+  export STUB_LIVE_PANES='%1 %2 %3 %4 %5'
+  export STUB_CURRENT_PANE='%9'
+}
+
+# A tmux stand-in: logs argv, answers list-panes and the current-pane query.
+write_stubs() {
+  cat > "$TASK_TMUX" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$TMUX_LOG"
+case "$1" in
+  list-panes) for pane in $STUB_LIVE_PANES; do printf '%s\n' "$pane"; done ;;
+  display-message)
+    if [ "$2" = "-p" ]; then printf '%s\n' "$STUB_CURRENT_PANE"; fi ;;
+esac
+STUB
+  cat > "$CLAUDE_PICKER" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$PICKER_LOG"
+STUB
+  chmod +x "$TASK_TMUX" "$CLAUDE_PICKER"
+  export TMUX_LOG PICKER_LOG
+}
+
+# write_session <name> <pane> <state> <updated_at>
+write_session() {
+  "$JQ" -n --arg sid "$1" --arg pane "$2" --arg state "$3" --argjson updated "$4" \
+    '{session_id: $sid, pane: $pane, state: $state, updated_at: $updated}' \
+    > "$CLAUDE_SESSIONS_DIR/$1.json"
+}
+
+order() { "$NEXT_WAITING" --order | tr '\n' ' ' | sed 's/ $//'; }
+
+test_order_needs_you_before_your_turn() {
+  reset_state
+  write_session a %1 your-turn 100
+  write_session b %2 needs-you 200
+  assert_equal '%2 %1' "$(order)" 'needs-you precedes your-turn despite being newer'
+}
+
+test_order_ties_broken_by_older_first() {
+  reset_state
+  write_session a %1 needs-you 300
+  write_session b %2 needs-you 100
+  write_session c %3 needs-you 200
+  assert_equal '%2 %3 %1' "$(order)" 'same state sorts by updated_at ascending'
+}
+
+test_skips_working_and_idle() {
+  reset_state
+  write_session a %1 working 100
+  write_session b %2 idle 100
+  write_session c %3 needs-you 100
+  assert_equal '%3' "$(order)" 'only needs-you and your-turn are listed'
+}
+
+test_skips_dead_panes() {
+  reset_state
+  write_session a %7 needs-you 100
+  write_session b %2 needs-you 200
+  assert_equal '%2' "$(order)" 'pane missing from list-panes is skipped'
+  assert_equal 2 "$(find "$CLAUDE_SESSIONS_DIR" -name '*.json' | wc -l | tr -d ' ')" \
+    'state files are not deleted'
+}
+
+test_cycles_past_current_pane() {
+  reset_state
+  write_session a %1 needs-you 100
+  write_session b %2 needs-you 200
+  write_session c %3 your-turn 100
+  STUB_CURRENT_PANE='%1' "$NEXT_WAITING"
+  assert_equal '--jump %2' "$(cat "$PICKER_LOG")" 'current first in order jumps to the second'
+}
+
+test_wraps_around_after_last() {
+  reset_state
+  write_session a %1 needs-you 100
+  write_session b %2 needs-you 200
+  STUB_CURRENT_PANE='%2' "$NEXT_WAITING"
+  assert_equal '--jump %1' "$(cat "$PICKER_LOG")" 'last pane wraps to the first'
+}
+
+test_current_not_in_list_jumps_to_first() {
+  reset_state
+  write_session a %1 needs-you 100
+  write_session b %2 needs-you 200
+  "$NEXT_WAITING"
+  assert_equal '--jump %1' "$(cat "$PICKER_LOG")" 'unlisted current pane jumps to the first'
+}
+
+test_empty_list_shows_message() {
+  reset_state
+  write_session a %1 working 100
+  "$NEXT_WAITING"
+  assert_contains 'display-message no Claude session is waiting' "$(cat "$TMUX_LOG")" \
+    'empty order shows a tmux message'
+  assert_equal '' "$(cat "$PICKER_LOG")" 'no jump happens'
+}
+
+run_suite() {
+  write_stubs
+  test_order_needs_you_before_your_turn
+  test_order_ties_broken_by_older_first
+  test_skips_working_and_idle
+  test_skips_dead_panes
+  test_cycles_past_current_pane
+  test_wraps_around_after_last
+  test_current_not_in_list_jumps_to_first
+  test_empty_list_shows_message
+}
+
+run_suite
+printf '\n%d checks, %d failures\n' "$checks" "$failures"
+[ "$failures" -eq 0 ]

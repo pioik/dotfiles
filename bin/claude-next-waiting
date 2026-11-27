@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# claude-next-waiting: jump to the next Claude session that is waiting on you.
+# Sessions are ordered needs-you before your-turn, older first within a state.
+#   claude-next-waiting          jump to the first waiting pane after the current one
+#   claude-next-waiting --order  print waiting live pane ids, one per line, in jump order
+set -euo pipefail
+
+STATE_DIR="${CLAUDE_SESSIONS_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/claude-sessions}"
+JQ="${JQ:-/usr/bin/jq}"
+TASK_TMUX="${TASK_TMUX:-tmux}"
+SCRIPT_DIR="$(dirname "$(realpath "$0")")"
+PICKER="${CLAUDE_PICKER:-$SCRIPT_DIR/claude-session-picker}"
+NO_WAITING_MESSAGE='no Claude session is waiting'
+
+# Waiting panes in jump order, regardless of liveness.
+waiting_panes() {
+  local files=("$STATE_DIR"/*.json)
+  [ -e "${files[0]}" ] || return 0
+  "$JQ" -rs '
+    map(select(.state == "needs-you" or .state == "your-turn"))
+    | sort_by([(if .state == "needs-you" then 0 else 1 end), (.updated_at // 0)])
+    | .[].pane' "${files[@]}"
+}
+
+live_panes() { "$TASK_TMUX" list-panes -a -F '#{pane_id}' 2>/dev/null || true; }
+
+ordered_live_panes() {
+  local live pane
+  live="$(live_panes)"
+  while IFS= read -r pane; do
+    [ -n "$pane" ] || continue
+    if printf '%s\n' "$live" | grep -qxF -- "$pane"; then
+      printf '%s\n' "$pane"
+    fi
+  done < <(waiting_panes)
+}
+
+# Prints the pane after $2 in the newline-separated list $1, wrapping around;
+# the first pane when $2 is not in the list.
+pane_after() {
+  local panes="$1" current="$2" pane found=0 first=''
+  while IFS= read -r pane; do
+    [ -n "$first" ] || first="$pane"
+    if [ "$found" -eq 1 ]; then
+      printf '%s\n' "$pane"
+      return 0
+    fi
+    [ "$pane" = "$current" ] && found=1
+  done <<< "$panes"
+  printf '%s\n' "$first"
+}
+
+jump_to_next() {
+  local panes current
+  panes="$(ordered_live_panes)"
+  if [ -z "$panes" ]; then
+    "$TASK_TMUX" display-message "$NO_WAITING_MESSAGE"
+    return 0
+  fi
+  current="$("$TASK_TMUX" display-message -p '#{pane_id}')"
+  "$PICKER" --jump "$(pane_after "$panes" "$current")"
+}
+
+case "${1:-}" in
+  --order) ordered_live_panes ;;
+  '')      jump_to_next ;;
+  *)
+    echo "usage: $(basename "$0") [--order]" >&2
+    exit 2 ;;
+esac
