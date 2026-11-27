@@ -96,6 +96,26 @@ worktree_is_top_level() {
   [ "$inside" = 'true' ] && [ -z "$prefix" ]
 }
 
+# Prints every local change, untracked files and submodule changes included.
+# The explicit flags override user config such as status.showUntrackedFiles=no
+# or submodule.<name>.ignore=all, which would otherwise hide work.
+worktree_local_changes() {
+  git -C "$1" status --porcelain --untracked-files=all --ignore-submodules=none
+}
+
+# Refuses (non-zero, message) unless the worktree is provably clean right now.
+worktree_require_clean() {
+  local worktree="$1" changes
+  if ! worktree_is_top_level "$worktree" || ! changes="$(worktree_local_changes "$worktree")"; then
+    printf 'refusing to remove %s: cannot check it for local changes\n' "$worktree" >&2
+    return 1
+  fi
+  if [ -n "$changes" ]; then
+    printf 'refusing to remove %s: %s\n' "$worktree" "$UNSAFE_DIRTY" >&2
+    return 1
+  fi
+}
+
 # Rule 4: the branch's upstream was deleted and glab reports a merged MR from
 # that branch whose head is exactly HEAD. glab's text output prints a "no
 # merged merge requests" sentence on stdout, so only parsed JSON counts.
@@ -120,7 +140,7 @@ worktree_first_unsafe_reason() {
     return 0
   fi
   worktree_is_top_level "$worktree" || return 1
-  status="$(git -C "$worktree" status --porcelain)" || return 1
+  status="$(worktree_local_changes "$worktree")" || return 1
   if [ -n "$status" ]; then
     printf '%s\n' "$UNSAFE_DIRTY"
     return 0
@@ -136,6 +156,8 @@ worktree_first_unsafe_reason() {
 # worktree_unsafe_reason <worktree> <start-commit>: a query (no fetch). Safe:
 # prints nothing, returns 0. Unsafe: prints missing|dirty|unpushed|unknown
 # and returns 1. Callers must treat any non-zero status as unsafe.
+# Run worktree_refresh_remote first: the "pushed" rule trusts the local
+# remote-tracking refs, and a deleted upstream only shows as gone after a prune.
 worktree_unsafe_reason() {
   local reason
   if ! manifest_require_args 'worktree_unsafe_reason <worktree> <start-commit>' 2 "$#"; then
@@ -155,7 +177,8 @@ worktree_refresh_remote() {
   git -C "$1" fetch --quiet --prune
 }
 
-# Never forces: git refuses to remove a worktree with local changes.
+# Never forces. Re-checks for local changes itself right before removing,
+# because git's own guard honors config that can hide untracked files.
 worktree_remove() {
   manifest_require_args 'worktree_remove <main-dir> <worktree>' 2 "$#" || return 1
   local main_dir="$1" worktree="$2"
@@ -163,5 +186,6 @@ worktree_remove() {
     git -C "$main_dir" worktree prune
     return
   fi
+  worktree_require_clean "$worktree" || return 1
   git -C "$main_dir" worktree remove "$worktree"
 }

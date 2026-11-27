@@ -501,10 +501,18 @@ test_lease_rejects_invalid_id() {
   assert_no_file "$CLAUDE_WORKTREES_ROOT" 'nothing created'
 }
 
+# Removes every remote-tracking ref, so no remote branch contains any commit.
+forget_remote_branches() {
+  git -C "$FIXTURE_MAIN" for-each-ref --format='delete %(refname)' refs/remotes |
+    git -C "$FIXTURE_MAIN" update-ref --no-deref --stdin
+}
+
 test_safe_when_untouched() {
   reset_git_fixture
   lease_fixture_worktree
-  assert_equal '0:' "$(unsafe_verdict "$LEASED_PATH" "$LEASED_START")" 'fresh worktree is safe'
+  forget_remote_branches
+  assert_equal '' "$(git -C "$LEASED_PATH" branch -r --contains HEAD)" 'no remote branch contains start'
+  assert_equal '0:' "$(unsafe_verdict "$LEASED_PATH" "$LEASED_START")" 'HEAD at start is safe on its own'
 }
 
 test_safe_when_pushed() {
@@ -566,6 +574,26 @@ test_unsafe_when_untracked_file() {
   assert_equal '1:dirty' "$(unsafe_verdict "$LEASED_PATH" "$LEASED_START")" 'untracked file is dirty'
 }
 
+test_unsafe_when_untracked_hidden_by_config() {
+  reset_git_fixture
+  lease_fixture_worktree
+  git -C "$FIXTURE_MAIN" config status.showUntrackedFiles no
+  printf 'new\n' >"$LEASED_PATH/notes.txt"
+  assert_equal '1:dirty' "$(unsafe_verdict "$LEASED_PATH" "$LEASED_START")" \
+    'untracked file is dirty despite status.showUntrackedFiles=no'
+}
+
+test_unsafe_when_submodule_change_hidden_by_config() {
+  reset_git_fixture
+  lease_fixture_worktree
+  git -C "$LEASED_PATH" submodule add -q "$FIXTURE_ORIGIN" sub 2>/dev/null
+  git -C "$LEASED_PATH" commit -q -m 'add submodule'
+  git -C "$LEASED_PATH" config submodule.sub.ignore all
+  printf 'edit\n' >>"$LEASED_PATH/sub/README"
+  assert_equal '1:dirty' "$(unsafe_verdict "$LEASED_PATH" "$LEASED_START")" \
+    'submodule change is dirty despite submodule.<name>.ignore=all'
+}
+
 test_unsafe_when_local_commit_unpushed() {
   reset_git_fixture
   lease_fixture_worktree
@@ -613,6 +641,19 @@ test_remove_never_forces() {
   assert_equal '2' "$(registered_worktree_count)" 'registration kept'
 }
 
+test_remove_refuses_untracked_hidden_by_config() {
+  reset_git_fixture
+  lease_fixture_worktree
+  git -C "$FIXTURE_MAIN" config status.showUntrackedFiles no
+  printf 'precious\n' >"$LEASED_PATH/notes.txt"
+  local message status=0
+  message="$(worktree_remove "$FIXTURE_MAIN" "$LEASED_PATH" 2>&1)" || status=$?
+  assert_equal '1' "$status" 'remove refuses hidden untracked work'
+  assert_matches 'dirty' "$message" 'message names the reason'
+  assert_equal 'precious' "$(cat "$LEASED_PATH/notes.txt")" 'hidden untracked work kept'
+  assert_equal '2' "$(registered_worktree_count)" 'registration kept'
+}
+
 setup_git_sandbox
 
 TEST_FUNCTIONS=(
@@ -652,11 +693,14 @@ TEST_FUNCTIONS=(
   test_unsafe_when_commits_follow_the_merged_mr
   test_unsafe_when_dirty
   test_unsafe_when_untracked_file
+  test_unsafe_when_untracked_hidden_by_config
+  test_unsafe_when_submodule_change_hidden_by_config
   test_unsafe_when_local_commit_unpushed
   test_safe_rule_errors_are_unsafe
   test_done_handles_missing_worktree_dir
   test_remove_clean_worktree
   test_remove_never_forces
+  test_remove_refuses_untracked_hidden_by_config
 )
 
 run_suite() {
