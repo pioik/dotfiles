@@ -153,7 +153,7 @@ preview_row() {
   "$JQ" '.repos // {} | map_values({main, worktree})' "$manifest"
 }
 
-# A claude-new session owns its whole tmux session, so take that down; an ad-hoc
+# A task session owns its whole tmux session, so take that down; an ad-hoc
 # one is only a pane in somebody else's session, so take down just its window.
 kill_target() {
   local pane="$1"
@@ -161,7 +161,7 @@ kill_target() {
   local sess
   sess="$("$TASK_TMUX" display-message -p -t "$pane" '#{session_name}' 2>/dev/null || true)"
   [ -n "$sess" ] || return 0
-  if [ -n "$("$TASK_TMUX" show-options -t "$sess" -qv @claude_name 2>/dev/null)" ]; then
+  if [ -n "$("$TASK_TMUX" show-options -t "$sess" -qv @claude_task 2>/dev/null)" ]; then
     "$TASK_TMUX" kill-session -t "$sess" 2>/dev/null || true
   else
     "$TASK_TMUX" kill-window -t "$pane" 2>/dev/null || true

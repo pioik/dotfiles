@@ -225,9 +225,9 @@ find_dirs() {
     # list TMUX sessions
     if [[ -n "${TMUX}" ]]; then
         current_session=$(tmux display-message -p '#S')
-        tmux list-sessions -F "#{?#{@claude_name},,[TMUX] #{session_name}}" 2>/dev/null | sed '/^$/d' | grep -vFx "[TMUX] $current_session"
+        tmux list-sessions -F "#{?#{@claude_task},,[TMUX] #{session_name}}" 2>/dev/null | sed '/^$/d' | grep -vFx "[TMUX] $current_session"
     else
-        tmux list-sessions -F "#{?#{@claude_name},,[TMUX] #{session_name}}" 2>/dev/null | sed '/^$/d'
+        tmux list-sessions -F "#{?#{@claude_task},,[TMUX] #{session_name}}" 2>/dev/null | sed '/^$/d'
     fi
 
     # note: TS_SEARCH_PATHS is an array of paths to search for directories

@@ -151,7 +151,6 @@ write_state() {
     --arg cwd "$cwd" \
     --arg project "$project" \
     --arg pane "${TMUX_PANE:-}" \
-    --arg name "${CLAUDE_SESSION_NAME:-}" \
     --arg event "$event" \
     --arg prompt "$prompt" \
     --arg message "$message" \
@@ -163,7 +162,6 @@ write_state() {
     .session_id = $sid
     | .state = $state
     | .updated_at = $now
-    | (if $name != "" then .name = $name else . end)
     | (if $cwd != "" then .cwd = $cwd else . end)
     | (if $project != "" then .project = $project else . end)
     | (if $pane != "" then .pane = $pane else . end)

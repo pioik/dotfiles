@@ -18,7 +18,7 @@ source "$SCRIPT_DIR/lib/task-manifest.sh"
 export CLAUDE_SESSIONS_DIR="$TEST_ROOT/sessions"
 export CLAUDE_TASKS_DIR="$TEST_ROOT/tasks"
 # The real session's environment must not leak into the state files.
-unset CLAUDE_PROJECT_DIR CLAUDE_SESSION_NAME TMUX_PANE CLAUDE_TASK_ID CLAUDE_TASK_INTERNAL
+unset CLAUDE_PROJECT_DIR TMUX_PANE CLAUDE_TASK_ID CLAUDE_TASK_INTERNAL
 
 SESSION_ID="claude-test"
 FALLBACK_TITLE_LENGTH=60
