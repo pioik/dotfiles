@@ -240,10 +240,11 @@ open_window() {
   open_plain_window "$kind" "$sess" "$name" "$cwd"
 }
 
-# The fzf binding runs silently, so surface a failure in the tmux status line.
-open_window_reporting_failure() {
+# Runs a command whose output nobody sees (an execute-silent fzf binding) and
+# surfaces its failure in the tmux status line.
+run_reporting_failure() {
   local reason
-  if ! reason="$(open_window "$@" 2>&1)"; then
+  if ! reason="$("$@" 2>&1)"; then
     "$TASK_TMUX" display-message "$reason"
     return 1
   fi
@@ -281,7 +282,7 @@ case "${1:-}" in
   --kill)    kill_target "${2:-}" ;;
   --kill-unnamed) kill_unnamed ;;
   --watch)   watch_pane "${2:-}" ;;
-  --open)    open_window_reporting_failure "${2:-}" "${3:-}" ;;
+  --open)    run_reporting_failure open_window "${2:-}" "${3:-}" ;;
   --jump)    jump "${2:-}" ;;
   --*)       usage; exit 2 ;;
   *)         main ;;
