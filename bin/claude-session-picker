@@ -226,11 +226,11 @@ window_suffix() {
   esac
 }
 
-# Repo name of the tree at $1: its git toplevel, else the directory itself.
-repo_name_for() {
+# The git toplevel of the directory $1, else the directory itself.
+toplevel_for() {
   local toplevel
   toplevel="$(git -C "$1" rev-parse --show-toplevel 2>/dev/null || true)"
-  basename "${toplevel:-$1}"
+  printf '%s' "${toplevel:-$1}"
 }
 
 window_exists() {
@@ -248,20 +248,34 @@ create_window() {
 
 # Opens (or switches to) the window for $kind, at the directory Claude works in.
 open_window() {
-  local kind="$1" pane="$2" suffix sess fallback cwd name
+  local kind="$1" pane="$2" suffix sess fallback cwd toplevel name
   suffix="$(window_suffix "$kind")" || { echo "Unknown kind: $kind" >&2; return 1; }
   sess="$("$TASK_TMUX" display-message -p -t "$pane" '#{session_name}' 2>/dev/null || true)"
   [ -n "$sess" ] || { echo "Pane $pane is gone." >&2; return 1; }
   fallback="$("$TASK_TMUX" display-message -p -t "$pane" '#{pane_current_path}')"
   cwd="$("$SCRIPT_DIR/tmux-claude-cwd" "$pane" "$fallback")"
-  name="$(repo_name_for "$cwd"):$suffix"
+  toplevel="$(toplevel_for "$cwd")"
+  name="$(basename "$toplevel"):$suffix"
   if [ "$kind" = review ]; then
-    bash "$REVIEW_WINDOWS_SCRIPT" --session "$sess" --name "$name" --focus "$cwd"
+    bash "$REVIEW_WINDOWS_SCRIPT" --session "$sess" --name "$name" --focus "$toplevel"
     return
   fi
   window_exists "$sess" "$name" || create_window "$kind" "$sess" "$name" "$cwd"
   "$TASK_TMUX" switch-client -t "$sess"
   "$TASK_TMUX" select-window -t "$sess:=$name"
+}
+
+# The fzf binding runs silently, so surface a failure in the tmux status line.
+open_window_reporting_failure() {
+  local reason
+  if ! reason="$(open_window "$@" 2>&1)"; then
+    "$TASK_TMUX" display-message "$reason"
+    return 1
+  fi
+}
+
+usage() {
+  echo "usage: $(basename "$0") [--rows|--toggle|--format-row <file>|--open <shell|nvim|review> <pane>|--kill <pane>|--kill-unnamed|--watch <pane>|--jump <pane>]" >&2
 }
 
 main() {
@@ -292,7 +306,8 @@ case "${1:-}" in
   --kill)    kill_target "${2:-}" ;;
   --kill-unnamed) kill_unnamed ;;
   --watch)   watch_pane "${2:-}" ;;
-  --open)    open_window "${2:-}" "${3:-}" ;;
+  --open)    open_window_reporting_failure "${2:-}" "${3:-}" ;;
   --jump)    jump "${2:-}" ;;
+  --*)       usage; exit 2 ;;
   *)         main ;;
 esac

@@ -189,6 +189,36 @@ test_open_review_delegates_to_review_script() {
     "$(cat "$REVIEW_LOG")" 'review script receives session, name, focus and cwd'
 }
 
+test_open_review_passes_toplevel_for_subdirectory_cwd() {
+  reset_state
+  local repo="$TEST_ROOT/api-server"
+  mkdir -p "$repo/src/deep"
+  git init -q "$repo"
+  write_session s1 '{}' "$repo/src/deep"
+  STUB_PANE_PATH="$TEST_ROOT" "$PICKER" --open review "$LIVE_PANE"
+  local toplevel; toplevel="$(cd "$repo" && pwd -P)"
+  assert_equal "--session $STUB_SESSION --name api-server:review --focus $toplevel" \
+    "$(cat "$REVIEW_LOG")" 'review receives the git toplevel of a subdirectory cwd'
+}
+
+test_open_failure_is_shown_via_tmux_message() {
+  reset_state
+  write_session s1 '{}'
+  local status=0
+  STUB_PANE_PATH="$TEST_ROOT" "$PICKER" --open bogus "$LIVE_PANE" 2>/dev/null || status=$?
+  assert_equal 1 "$status" 'failed open exits non-zero'
+  assert_contains 'display-message Unknown kind: bogus' "$(cat "$TMUX_LOG")" \
+    'failure reason is shown with tmux display-message'
+}
+
+test_unknown_option_prints_usage_and_exits_2() {
+  reset_state
+  local status=0 errors
+  errors="$("$PICKER" --bogus 2>&1 >/dev/null </dev/null)" || status=$?
+  assert_equal 2 "$status" 'unknown option exits 2'
+  assert_contains 'usage' "$errors" 'unknown option prints usage to stderr'
+}
+
 run_suite() {
   write_stubs
   test_row_label_prefers_ticket_and_title
@@ -199,6 +229,9 @@ run_suite() {
   test_open_reuses_existing_window
   test_open_creates_window_at_cwd
   test_open_review_delegates_to_review_script
+  test_open_review_passes_toplevel_for_subdirectory_cwd
+  test_open_failure_is_shown_via_tmux_message
+  test_unknown_option_prints_usage_and_exits_2
 }
 
 run_suite
