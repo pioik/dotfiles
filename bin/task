@@ -137,12 +137,18 @@ new_session_id() {
   printf '%s\n' "$session_id"
 }
 
+# claude_launch <id>: the claude invocation shared by `task new` and `task
+# resume`: tags the task and loads the CLAUDE.md of every --add-dir repo.
+claude_launch() {
+  printf 'env CLAUDE_TASK_ID=%s CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1 claude\n' "$(printf '%q' "$1")"
+}
+
 # claude_command <id> <session-id> [<additional-dir>...]: the claude window's
 # shell command. Dropping back into a shell keeps the session alive.
 claude_command() {
   local id="$1" session_id="$2" dir command
   shift 2
-  command="env CLAUDE_TASK_ID=$id CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1 claude --session-id $session_id"
+  command="$(claude_launch "$id") --session-id $session_id"
   for dir in "$@"; do
     command+=" --add-dir $(printf '%q' "$dir")"
   done

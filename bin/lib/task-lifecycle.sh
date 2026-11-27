@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # task-lifecycle.sh: `task park`, `resume`, `done` and `sweep`. Sourced by
 # bin/task; sets no shell options. Needs bin/task's switch_to, die, usage,
-# require_arg_count, manifest_query, CLAUDE_WINDOW_NAME and TASK_TMUX_OPTION.
+# require_arg_count, manifest_query, claude_launch, CLAUDE_WINDOW_NAME and
+# TASK_TMUX_OPTION.
 #
 # `done` removes worktrees, so it only ever calls worktree_remove (which never
 # forces) after worktree_refresh_remote and worktree_unsafe_reason agreed the
@@ -12,7 +13,6 @@ source "${BASH_SOURCE[0]%/*}/task-ls.sh"
 # shellcheck source=task-worktree.sh
 source "${BASH_SOURCE[0]%/*}/task-worktree.sh"
 
-CLAUDE_ENV_PREFIX='env CLAUDE_TASK_ID=%s CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1 claude'
 FETCH_FAILED_REASON='fetch failed'
 SWEEP_TAG='scratch'
 # The task ls states a scratch task may be swept in (besides dormant).
@@ -89,7 +89,7 @@ resume_add_dirs() {
 resume_command() {
   local id="$1" session_id="$2" claude add_dirs='' dir
   shift 2
-  claude="$(printf "$CLAUDE_ENV_PREFIX" "$(printf '%q' "$id")")"
+  claude="$(claude_launch "$id")"
   for dir in "$@"; do
     add_dirs+=" --add-dir $(printf '%q' "$dir")"
   done
