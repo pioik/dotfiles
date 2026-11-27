@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # claude-session-hook-test: feeds hook JSON to bin/claude-session-hook against a
-# throwaway session-state directory, so the suite never touches the real one and
-# needs no running tmux server.
+# throwaway session-state directory, a throwaway task directory and stub
+# task/claude/tmux binaries, so the suite never touches real state, never runs
+# a real claude and needs no running tmux server.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -11,12 +12,32 @@ JQ="${JQ:-/usr/bin/jq}"
 TEST_ROOT="$(mktemp -d)"
 trap 'rm -rf "$TEST_ROOT"' EXIT
 
+# shellcheck source=lib/task-manifest.sh
+source "$SCRIPT_DIR/lib/task-manifest.sh"
+
 export CLAUDE_SESSIONS_DIR="$TEST_ROOT/sessions"
+export CLAUDE_TASKS_DIR="$TEST_ROOT/tasks"
 # The real session's environment must not leak into the state files.
-unset CLAUDE_PROJECT_DIR CLAUDE_SESSION_NAME TMUX_PANE
+unset CLAUDE_PROJECT_DIR CLAUDE_SESSION_NAME TMUX_PANE CLAUDE_TASK_ID CLAUDE_TASK_INTERNAL
 
 SESSION_ID="claude-test"
 FALLBACK_TITLE_LENGTH=60
+TASK_ID="t-aaaaaa"
+TMUX_SESSION_NAME="work"
+LAUNCH_DIR="/work/repo"
+CONTEXT_TEXT="You are working on task $TASK_ID."
+HAIKU_TITLE="Fix the login poll"
+HAIKU_PENDING_TIMEOUT_SECONDS=120
+WAIT_ATTEMPTS=100
+WAIT_INTERVAL_SECONDS=0.05
+
+STUB_DIR="$TEST_ROOT/stubs"
+# Every stub call (task and claude) is one line here, in call order.
+export CALL_LOG="$TEST_ROOT/calls.log"
+# task stub: "<subcommand> present|absent" for the session's state file.
+export STATE_SEEN_LOG="$TEST_ROOT/state-seen.log"
+# Present while the claude stub must wait before answering.
+export CLAUDE_GATE="$TEST_ROOT/claude-gate"
 
 failures=0
 checks=0
@@ -33,9 +54,82 @@ assert_equal() {
   fi
 }
 
+# The task stub logs argv joined by ' | ', applies _set to the real manifest
+# through the library, prints canned output per subcommand and exits with
+# STUB_TASK_EXIT (failing runs also print junk to stdout and stderr).
+write_task_stub() {
+  cat >"$STUB_DIR/task" <<STUB
+#!/usr/bin/env bash
+line="\$1"
+for arg in "\${@:2}"; do line+=" | \$arg"; done
+printf '%s\n' "\$line" >>"\$CALL_LOG"
+case "\$1" in
+  _link) sid="\$3" ;;
+  _adhoc|_end) sid="\$2" ;;
+  *) sid="" ;;
+esac
+if [ -n "\$sid" ]; then
+  state=absent
+  [ -f "\$CLAUDE_SESSIONS_DIR/\$sid.json" ] && state=present
+  printf '%s %s\n' "\$1" "\$state" >>"\$STATE_SEEN_LOG"
+fi
+if [ "\${STUB_TASK_EXIT:-0}" != 0 ]; then
+  echo 'junk on stdout'
+  echo 'junk on stderr' >&2
+  exit "\$STUB_TASK_EXIT"
+fi
+case "\$1" in
+  _id-for-session|_adhoc) [ -z "\${STUB_TASK_ID:-}" ] || printf '%s\n' "\$STUB_TASK_ID" ;;
+  _context) printf '%s\n' "\${STUB_CONTEXT:-}" ;;
+  _set) source "$SCRIPT_DIR/lib/task-manifest.sh"; manifest_set "\$2" "\$3" "\$4" ;;
+esac
+STUB
+  chmod +x "$STUB_DIR/task"
+}
+
+# The claude stub logs its argv (newlines as \n) and the guard variables, waits while
+# CLAUDE_GATE exists, then answers with a messy multi-line title.
+write_claude_stub() {
+  cat >"$STUB_DIR/claude" <<'STUB'
+#!/usr/bin/env bash
+args="$*"
+printf 'claude | internal=%s | pane=%s | %s\n' "${CLAUDE_TASK_INTERNAL:-}" \
+  "${TMUX_PANE-unset}" "${args//$'\n'/\\n}" >>"$CALL_LOG"
+for _ in $(seq 1 100); do [ -e "$CLAUDE_GATE" ] || break; sleep 0.05; done
+printf '\n  "Fix the   login poll"  \nsecond line\n'
+STUB
+  chmod +x "$STUB_DIR/claude"
+}
+
+write_tmux_stub() {
+  printf '#!/usr/bin/env bash\nprintf "%%s\\n" "%s"\n' "$TMUX_SESSION_NAME" >"$STUB_DIR/tmux"
+  chmod +x "$STUB_DIR/tmux"
+}
+
+setup_stubs() {
+  mkdir -p "$STUB_DIR"
+  write_task_stub
+  write_claude_stub
+  write_tmux_stub
+  export TASK_BIN="$STUB_DIR/task"
+  export TASK_CLAUDE="$STUB_DIR/claude"
+  export TASK_TMUX="$STUB_DIR/tmux"
+}
+
 reset_state() {
-  rm -rf "$CLAUDE_SESSIONS_DIR"
-  mkdir -p "$CLAUDE_SESSIONS_DIR"
+  rm -rf "$CLAUDE_SESSIONS_DIR" "$CLAUDE_TASKS_DIR" "$CLAUDE_GATE"
+  mkdir -p "$CLAUDE_SESSIONS_DIR" "$CLAUDE_TASKS_DIR"
+  : >"$CALL_LOG"
+  : >"$STATE_SEEN_LOG"
+}
+
+# create_task <fields-json>: the manifest $TASK_ID with <fields-json> merged in.
+create_task() {
+  manifest_create_with_fields "$TASK_ID" "$1" "$LAUNCH_DIR"
+}
+
+task_field() {
+  manifest_get "$TASK_ID" "$1 // \"absent\""
 }
 
 # Reads a jq filter from the session's state file; absent fields print "absent".
@@ -43,23 +137,75 @@ state_field() {
   "$JQ" -r "$1 // \"absent\"" "$CLAUDE_SESSIONS_DIR/$SESSION_ID.json"
 }
 
+# Fails the check unless stdout is empty or exactly one JSON object.
+assert_valid_output() {
+  local verdict=ok
+  if [ -n "$HOOK_OUTPUT" ]; then
+    verdict="$(printf '%s' "$HOOK_OUTPUT" |
+      "$JQ" -rs 'if length == 1 and (.[0] | type) == "object" then "ok" else "bad" end' \
+      2>/dev/null)" || verdict=bad
+  fi
+  checks=$((checks + 1))
+  if [ "$verdict" != ok ]; then
+    printf '  FAIL hook stdout is not one JSON object: %s\n' "$HOOK_OUTPUT"
+    failures=$((failures + 1))
+  fi
+}
+
+# run_hook <json>: runs the hook, sets HOOK_OUTPUT and HOOK_STATUS, checks stdout.
+run_hook() {
+  HOOK_STATUS=0
+  HOOK_OUTPUT="$(printf '%s' "$1" | "$HOOK")" || HOOK_STATUS=$?
+  assert_valid_output
+}
+
 # Sends a UserPromptSubmit event; an optional second argument is session_title.
 submit_prompt() {
   local prompt="$1" session_title="${2:-}"
-  "$JQ" -n --arg sid "$SESSION_ID" --arg prompt "$prompt" \
+  run_hook "$("$JQ" -n --arg sid "$SESSION_ID" --arg prompt "$prompt" \
     --arg title "$session_title" \
     '{hook_event_name: "UserPromptSubmit", session_id: $sid, prompt: $prompt}
-     | (if $title != "" then .session_title = $title else . end)' \
-    | "$HOOK"
+     | (if $title != "" then .session_title = $title else . end)')"
 }
 
+# start_session [<session_title> [<source> [<session-id>]]]
 start_session() {
-  local session_title="${1:-}"
-  "$JQ" -n --arg sid "$SESSION_ID" --arg title "$session_title" \
-    '{hook_event_name: "SessionStart", session_id: $sid}
-     | (if $title != "" then .session_title = $title else . end)' \
-    | "$HOOK"
+  local session_title="${1:-}" source="${2:-startup}" sid="${3:-$SESSION_ID}"
+  run_hook "$("$JQ" -n --arg sid "$sid" --arg title "$session_title" \
+    --arg source "$source" --arg cwd "$LAUNCH_DIR" \
+    '{hook_event_name: "SessionStart", session_id: $sid, source: $source, cwd: $cwd}
+     | (if $title != "" then .session_title = $title else . end)')"
 }
+
+send_event() {
+  run_hook "$("$JQ" -n --arg event "$1" --arg sid "$SESSION_ID" \
+    '{hook_event_name: $event, session_id: $sid, message: "needs permission"}')"
+}
+
+calls() { cat "$CALL_LOG"; }
+task_calls() { grep -v '^claude |' "$CALL_LOG" || true; }
+claude_calls() { grep '^claude |' "$CALL_LOG" || true; }
+line_number_of() { { grep -nF -- "$1" "$CALL_LOG" || true; } | head -n 1 | cut -d: -f1; }
+
+# Reads a jq filter from the hook's stdout; absent fields (or no output) print "absent".
+output_field() {
+  local output="$HOOK_OUTPUT"
+  [ -n "$output" ] || output='{}'
+  printf '%s' "$output" | "$JQ" -r "$1 // \"absent\""
+}
+
+# wait_until <command...>: polls until the command succeeds or time runs out.
+wait_until() {
+  local attempt
+  for ((attempt = 0; attempt < WAIT_ATTEMPTS; attempt++)); do
+    "$@" && return 0
+    sleep "$WAIT_INTERVAL_SECONDS"
+  done
+  return 1
+}
+
+claude_was_called() { [ -n "$(claude_calls)" ]; }
+haiku_title_landed() { [ "$(task_field .title_source)" = haiku ]; }
 
 test_session_title_is_recorded() {
   reset_state
@@ -168,6 +314,195 @@ test_ticket_needs_word_boundary() {
   assert_equal 'absent' "$(state_field .ticket)" 'suffix glued to the key is rejected'
 }
 
+test_sessionstart_links_task_and_emits_context() {
+  reset_state
+  create_task '{}'
+  CLAUDE_TASK_ID="$TASK_ID" STUB_CONTEXT="$CONTEXT_TEXT" start_session
+  assert_equal "_link | $TASK_ID | $SESSION_ID | $LAUNCH_DIR" "$(task_calls | head -n 1)" \
+    'SessionStart links the task to the session'
+  assert_equal '_link present' "$(cat "$STATE_SEEN_LOG")" 'state file is written before _link'
+  assert_equal 'SessionStart' "$(output_field .hookSpecificOutput.hookEventName)" \
+    'context output names SessionStart'
+  assert_equal "$CONTEXT_TEXT" "$(output_field .hookSpecificOutput.additionalContext)" \
+    'task context becomes additionalContext'
+  assert_equal 'absent' "$(output_field .hookSpecificOutput.sessionTitle)" \
+    'no sessionTitle without a user title'
+}
+
+test_sessionstart_adhoc_requires_tmux_pane() {
+  reset_state
+  STUB_TASK_ID="$TASK_ID" start_session
+  assert_equal '' "$(calls)" 'no task call outside tmux'
+  assert_equal '' "$HOOK_OUTPUT" 'no output outside tmux'
+  create_task '{}'
+  TMUX_PANE='%5' STUB_TASK_ID="$TASK_ID" STUB_CONTEXT="$CONTEXT_TEXT" start_session
+  assert_equal "_adhoc | $SESSION_ID | $LAUNCH_DIR | $TMUX_SESSION_NAME" \
+    "$(task_calls | head -n 1)" 'a tmux pane gets an ad hoc task'
+  assert_equal '_adhoc present' "$(cat "$STATE_SEEN_LOG")" 'state file is written before _adhoc'
+  assert_equal "$CONTEXT_TEXT" "$(output_field .hookSpecificOutput.additionalContext)" \
+    'ad hoc task context becomes additionalContext'
+}
+
+test_internal_runs_are_ignored_entirely() {
+  reset_state
+  create_task '{}'
+  local event
+  # SessionEnd first: a later event would otherwise hide a state file it removed.
+  for event in SessionEnd SessionStart UserPromptSubmit Stop; do
+    CLAUDE_TASK_INTERNAL=1 TMUX_PANE='%5' CLAUDE_TASK_ID="$TASK_ID" STUB_TASK_ID="$TASK_ID" \
+      run_hook "$("$JQ" -n --arg event "$event" --arg sid "$SESSION_ID" \
+        '{hook_event_name: $event, session_id: $sid, prompt: "hello"}')"
+    assert_equal '0:' "$HOOK_STATUS:$HOOK_OUTPUT" "internal $event exits 0 silently"
+  done
+  assert_equal 'absent' "$([ -e "$CLAUDE_SESSIONS_DIR/$SESSION_ID.json" ] && echo present || echo absent)" \
+    'internal run writes no state file'
+  assert_equal '' "$(calls)" 'internal run makes no task or claude call'
+}
+
+test_haiku_spawned_once_while_pending() {
+  reset_state
+  create_task '{}'
+  touch "$CLAUDE_GATE"
+  CLAUDE_TASK_ID="$TASK_ID" TMUX_PANE='%9' submit_prompt 'please fix the login poll'
+  CLAUDE_TASK_ID="$TASK_ID" TMUX_PANE='%9' submit_prompt 'and also the logout'
+  assert_equal 'haiku-pending' "$(task_field .title_source)" \
+    'the hook returns while Haiku is still running'
+  wait_until claude_was_called || true
+  assert_equal 1 "$(claude_calls | wc -l | tr -d ' ')" 'one Haiku run for two prompts'
+  local pending_line claude_line
+  pending_line="$(line_number_of "_set | $TASK_ID | .title_source | \"haiku-pending\"")"
+  claude_line="$(line_number_of 'claude |')"
+  assert_equal 'yes' "$([ -n "$pending_line" ] && [ "$pending_line" -lt "$claude_line" ] && echo yes || echo no)" \
+    'pending marker is written before the spawn'
+  assert_equal 'claude | internal=1 | pane=unset | -p --model claude-haiku-5-5 Reply with only a title of at most 6 words for a coding session that starts with this request:\n\nplease fix the login poll' \
+    "$(claude_calls | head -n 1)" 'Haiku runs internal, without TMUX_PANE, with the title prompt'
+  rm -f "$CLAUDE_GATE"
+  wait_until haiku_title_landed || true
+  assert_equal 'haiku' "$(task_field .title_source)" 'Haiku result marks the title haiku'
+  assert_equal "$HAIKU_TITLE" "$(task_field .title)" 'Haiku title is one trimmed line'
+}
+
+test_haiku_respawned_after_pending_timeout() {
+  reset_state
+  local now
+  now="$(date +%s)"
+  create_task "$("$JQ" -n --argjson since "$((now - HAIKU_PENDING_TIMEOUT_SECONDS + 30))" \
+    '{title: "old", title_source: "haiku-pending", title_pending_since: $since}')"
+  CLAUDE_TASK_ID="$TASK_ID" submit_prompt 'next prompt'
+  assert_equal '' "$(calls)" 'a fresh pending marker blocks a spawn'
+  rm -rf "$CLAUDE_TASKS_DIR"
+  create_task "$("$JQ" -n --argjson since "$((now - HAIKU_PENDING_TIMEOUT_SECONDS - 1))" \
+    '{title: "old", title_source: "haiku-pending", title_pending_since: $since}')"
+  CLAUDE_TASK_ID="$TASK_ID" submit_prompt 'next prompt'
+  wait_until haiku_title_landed || true
+  assert_equal 1 "$(claude_calls | wc -l | tr -d ' ')" 'a stale pending marker allows a new run'
+  assert_equal "$HAIKU_TITLE" "$(task_field .title)" 'the new run sets the title'
+}
+
+test_task_bin_defaults_to_home_bin() {
+  reset_state
+  local home="$TEST_ROOT/home" decoy_dir="$TEST_ROOT/decoy"
+  mkdir -p "$home/bin" "$decoy_dir"
+  cp "$STUB_DIR/task" "$home/bin/task"
+  printf '#!/usr/bin/env bash\necho "decoy $*" >>"$CALL_LOG"\n' >"$decoy_dir/task"
+  chmod +x "$decoy_dir/task"
+  HOOK_OUTPUT="$("$JQ" -n --arg sid "$SESSION_ID" '{hook_event_name: "SessionEnd", session_id: $sid}' |
+    env -u TASK_BIN HOME="$home" PATH="$decoy_dir:$PATH" "$HOOK")"
+  assert_valid_output
+  assert_equal "_end | $SESSION_ID" "$(calls)" 'the hook calls $HOME/bin/task, not the PATH decoy'
+}
+
+test_clear_relinks_same_task() {
+  reset_state
+  create_task '{}'
+  CLAUDE_TASK_ID="$TASK_ID" start_session '' clear 'new-session'
+  assert_equal "_link | $TASK_ID | new-session | $LAUNCH_DIR" "$(task_calls | head -n 1)" \
+    '/clear relinks the task to the new session id'
+}
+
+test_user_title_pushed_as_session_title() {
+  reset_state
+  create_task '{"title": "My task", "title_source": "user"}'
+  CLAUDE_TASK_ID="$TASK_ID" submit_prompt 'hello'
+  assert_equal 'UserPromptSubmit' "$(output_field .hookSpecificOutput.hookEventName)" \
+    'sessionTitle output names UserPromptSubmit'
+  assert_equal 'My task' "$(output_field .hookSpecificOutput.sessionTitle)" \
+    'user title is pushed as sessionTitle'
+  CLAUDE_TASK_ID="$TASK_ID" submit_prompt 'hello' 'My task'
+  assert_equal '' "$HOOK_OUTPUT" 'no push when Claude already has the title'
+  CLAUDE_TASK_ID="$TASK_ID" STUB_CONTEXT="$CONTEXT_TEXT" start_session 'Other' resume
+  assert_equal "My task|$CONTEXT_TEXT" \
+    "$(output_field '.hookSpecificOutput | "\(.sessionTitle)|\(.additionalContext)"')" \
+    'resume gets sessionTitle and context in one object'
+  CLAUDE_TASK_ID="$TASK_ID" start_session 'Other' clear
+  assert_equal 'absent' "$(output_field .hookSpecificOutput.sessionTitle)" \
+    'no sessionTitle on a clear SessionStart'
+  assert_equal '' "$(calls | grep '^_set' || true)" 'a user title is never overwritten'
+  assert_equal 0 "$(claude_calls | wc -l | tr -d ' ')" 'a user title spawns no Haiku run'
+}
+
+test_title_written_to_manifest_unless_user_sourced() {
+  reset_state
+  create_task '{}'
+  CLAUDE_TASK_ID="$TASK_ID" submit_prompt 'work on PLAT-7' 'Fix poll'
+  assert_equal 'Fix poll|claude' "$(task_field '"\(.title)|\(.title_source)"')" \
+    'session_title is written to the manifest'
+  assert_equal 'PLAT-7' "$(task_field .ticket)" 'ticket is written to the manifest'
+  : >"$CALL_LOG"
+  CLAUDE_TASK_ID="$TASK_ID" submit_prompt 'now DATA-9' 'Fix poll'
+  assert_equal '' "$(calls)" 'unchanged title and an existing ticket cause no writes'
+  rm -rf "$CLAUDE_TASKS_DIR"
+  create_task '{"title": "Mine", "title_source": "user"}'
+  CLAUDE_TASK_ID="$TASK_ID" submit_prompt 'x' 'Fix poll'
+  assert_equal 'Mine|user' "$(task_field '"\(.title)|\(.title_source)"')" \
+    'a user title is not overwritten by session_title'
+  rm -rf "$CLAUDE_TASKS_DIR"
+  create_task '{}'
+  touch "$CLAUDE_GATE"
+  STUB_TASK_ID="$TASK_ID" submit_prompt "$(printf 'abcdefghij%.0s' 1 2 3 4 5 6 7 8)"
+  assert_equal "_id-for-session | $SESSION_ID" "$(calls | grep '^_id-for-session' | head -n 1)" \
+    'without CLAUDE_TASK_ID the task is found by session'
+  assert_equal "$(printf 'abcdefghij%.0s' 1 2 3 4 5 6)" "$(task_field .title)" \
+    'prompt fallback title is written to the manifest'
+  rm -f "$CLAUDE_GATE"
+  wait_until haiku_title_landed || true
+}
+
+test_sessionend_calls_end_after_removing_state() {
+  reset_state
+  start_session
+  send_event SessionEnd
+  assert_equal "_end | $SESSION_ID" "$(calls)" 'SessionEnd ends the task session'
+  assert_equal '_end absent' "$(cat "$STATE_SEEN_LOG")" 'state file is gone before _end'
+}
+
+test_task_failure_never_breaks_hook() {
+  reset_state
+  create_task '{}'
+  local event task_id
+  for task_id in '' "$TASK_ID"; do
+    for event in SessionStart UserPromptSubmit SessionEnd; do
+      STUB_TASK_EXIT=1 TMUX_PANE='%5' STUB_TASK_ID="$TASK_ID" CLAUDE_TASK_ID="$task_id" \
+        run_hook "$("$JQ" -n --arg event "$event" --arg sid "$SESSION_ID" \
+          '{hook_event_name: $event, session_id: $sid, prompt: "PLAT-1 hello"}')"
+      assert_equal '0:' "$HOOK_STATUS:$HOOK_OUTPUT" "failing task keeps $event silent at exit 0"
+    done
+  done
+  assert_equal 0 "$(claude_calls | wc -l | tr -d ' ')" 'a failed pending marker spawns no Haiku run'
+  TASK_BIN="$TEST_ROOT/missing-task" CLAUDE_TASK_ID="$TASK_ID" submit_prompt 'hi'
+  assert_equal 0 "$HOOK_STATUS" 'a missing task binary keeps the hook at exit 0'
+}
+
+test_tool_events_make_no_task_calls() {
+  reset_state
+  create_task '{}'
+  local event
+  for event in PreToolUse PostToolUse Notification Stop; do
+    CLAUDE_TASK_ID="$TASK_ID" TMUX_PANE='%5' STUB_TASK_ID="$TASK_ID" send_event "$event"
+  done
+  assert_equal '' "$(calls)" 'tool, notification and stop events make no task call'
+}
+
 run_suite() {
   test_session_title_is_recorded
   test_session_title_on_session_start
@@ -183,8 +518,21 @@ run_suite() {
   test_no_ticket_for_lowercase
   test_ignores_non_ticket_tokens
   test_ticket_needs_word_boundary
+  test_sessionstart_links_task_and_emits_context
+  test_sessionstart_adhoc_requires_tmux_pane
+  test_internal_runs_are_ignored_entirely
+  test_haiku_spawned_once_while_pending
+  test_haiku_respawned_after_pending_timeout
+  test_task_bin_defaults_to_home_bin
+  test_clear_relinks_same_task
+  test_user_title_pushed_as_session_title
+  test_title_written_to_manifest_unless_user_sourced
+  test_sessionend_calls_end_after_removing_state
+  test_task_failure_never_breaks_hook
+  test_tool_events_make_no_task_calls
 }
 
+setup_stubs
 run_suite
 printf '\n%d checks, %d failures\n' "$checks" "$failures"
 [ "$failures" -eq 0 ]

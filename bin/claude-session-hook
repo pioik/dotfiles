@@ -4,14 +4,49 @@
 # PreToolUse, PostToolUse. The tool-use events flip needs-you back to working:
 # answering a permission prompt or AskUserQuestion fires no UserPromptSubmit,
 # so tool activity is the only signal that the session resumed.
+#
+# SessionStart, UserPromptSubmit and SessionEnd also link the session to its
+# `task` manifest. Every write goes through `task`; `task` failing or missing
+# never changes this hook's exit status or stdout. Prints at most one
+# hookSpecificOutput JSON object.
 set -euo pipefail
+
+# Our own background runs (the Haiku title) must leave no trace at all.
+if [ "${CLAUDE_TASK_INTERNAL:-}" = 1 ]; then exit 0; fi
 
 STATE_DIR="${CLAUDE_SESSIONS_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/claude-sessions}"
 JQ="${JQ:-/usr/bin/jq}"
+# Absolute by default, so a Taskwarrior `task` on PATH can never take over.
+TASK_BIN="${TASK_BIN:-$HOME/bin/task}"
+TASK_CLAUDE="${TASK_CLAUDE:-claude}"
+TASK_TMUX="${TASK_TMUX:-tmux}"
 
 FALLBACK_TITLE_LENGTH=60
 TICKET_PROJECTS=(PLAT CN DATA EX AN PROD)
 FIELD_SEPARATOR=$'\x1f'
+# SessionStart sources for which Claude applies a returned sessionTitle.
+SESSION_TITLE_SOURCES=(startup resume fork)
+HAIKU_MODEL='claude-haiku-5-5'
+HAIKU_PENDING_TIMEOUT_SECONDS=120
+# Caps the request passed to Haiku on the command line (pasted logs can be huge).
+HAIKU_REQUEST_MAX_CHARS=2000
+TITLE_PROMPT_PREFIX=$'Reply with only a title of at most 6 words for a coding session that starts with this request:\n\n'
+# Haiku's answer as a JSON string: its first non-blank line, unquoted, with
+# whitespace collapsed, cut to $max characters.
+HAIKU_TITLE_FILTER='
+  def tidy: gsub("\\s+"; " ") | ltrimstr(" ") | rtrimstr(" ");
+  [splits("\n") | tidy | ltrimstr("\"") | rtrimstr("\"") | tidy | select(. != "")]
+  | (.[0] // "") | .[0:$max] | rtrimstr(" ")'
+# Runs detached: asks Haiku for a title and stores it, unless the title stopped
+# being pending meanwhile (a /rename or a session_title won).
+# Args: <manifest-lib> <task-bin> <claude-bin> <model> <id> <title-prompt> <filter> <max>
+read -r -d '' HAIKU_TITLE_SCRIPT <<'SCRIPT' || true
+source "$1"
+title_json="$("$3" -p --model "$4" "$6" | "$JQ" -Rsc --argjson max "$8" "$7")" || exit 0
+[ "$title_json" != '""' ] || exit 0
+[ "$(manifest_get "$5" '.title_source // ""')" = haiku-pending ] || exit 0
+"$2" _set "$5" .title "$title_json" && "$2" _set "$5" .title_source '"haiku"'
+SCRIPT
 
 # Matches a Jira key made of a known project, delimited by non-alphanumerics so
 # tokens like XPLAT-1, PLAT-1x, UTF-8 or SHA-256 are rejected. Group 2 is the key.
@@ -40,12 +75,12 @@ extract_ticket() {
   return 0
 }
 
-# Sets event, sid, cwd and session_title from the hook input in one jq call;
-# the unit separator keeps empty fields and newlines.
+# Sets event, sid, start_source, cwd and session_title from the hook input in
+# one jq call; the unit separator keeps empty fields and newlines.
 read_input_fields() {
-  IFS="$FIELD_SEPARATOR" read -r -d '' event sid cwd session_title < <(
+  IFS="$FIELD_SEPARATOR" read -r -d '' event sid start_source cwd session_title < <(
     printf '%s' "$input" | "$JQ" -j '[(.hook_event_name // ""), (.session_id // ""),
-      (.cwd // ""), (.session_title // "")] | join("\u001f")'
+      (.source // ""), (.cwd // ""), (.session_title // "")] | join("\u001f")'
   ) || true
 }
 
@@ -134,20 +169,182 @@ write_state() {
     ' > "$file.tmp.$$" && mv "$file.tmp.$$" "$file"
 }
 
-main() {
-  input="$(cat)"
-  read_input_fields
-  [ -n "$sid" ] || exit 0
-  file="$STATE_DIR/$sid.json"
+# Runs a task subcommand, printing its stdout; stderr is discarded. Callers
+# add `|| ...` so a failing or missing task never fails the hook.
+run_task() {
+  "$TASK_BIN" "$@" 2>/dev/null
+}
 
-  if [ "$event" = "SessionEnd" ]; then
-    rm -f "$file"
-    exit 0
+# Sources the manifest library (read-only use) from this script's real dir;
+# ~/bin is a symlink. Loaded lazily, so tool events never pay for it.
+load_manifest_lib() {
+  local script_path
+  script_path="$(realpath "${BASH_SOURCE[0]}")" || return 1
+  MANIFEST_LIB="${script_path%/*}/lib/task-manifest.sh"
+  [ -f "$MANIFEST_LIB" ] || return 1
+  # shellcheck source=lib/task-manifest.sh
+  source "$MANIFEST_LIB"
+}
+
+is_task_id() {
+  [[ "$1" =~ $ID_PATTERN ]]
+}
+
+epoch_now() {
+  printf '%s' "${EPOCHSECONDS:-$(date +%s)}"
+}
+
+json_string() {
+  "$JQ" -n --arg value "$1" '$value'
+}
+
+launch_dir() {
+  printf '%s' "${CLAUDE_PROJECT_DIR:-$cwd}"
+}
+
+tmux_session_name() {
+  "$TASK_TMUX" display-message -p -t "$TMUX_PANE" '#{session_name}' 2>/dev/null || true
+}
+
+# Sets task_title, task_title_source, task_ticket and task_pending_since.
+read_task_fields() {
+  local fields
+  fields="$(manifest_get "$1" '[(.title // ""), (.title_source // ""), (.ticket // ""),
+    (.title_pending_since // 0 | tostring)] | join("\u001f")' 2>/dev/null)" || return 1
+  IFS="$FIELD_SEPARATOR" read -r -d '' task_title task_title_source task_ticket \
+    task_pending_since <<<"$fields" || true
+  task_pending_since="${task_pending_since%$'\n'}"
+  # Arithmetic on anything else would abort the hook.
+  [[ "$task_pending_since" =~ ^[0-9]+$ ]] || task_pending_since=0
+}
+
+# Prints the first line of stdin (a task id), without spawning head.
+first_line() {
+  local line=""
+  IFS= read -r line || true
+  printf '%s' "$line"
+}
+
+set_task_field() {
+  run_task _set "$1" "$2" "$3" >/dev/null
+}
+
+# Prints the manifest's user title when Claude does not show it yet.
+user_title_to_push() {
+  if [ "$task_title_source" = user ] && [ "$task_title" != "$session_title" ]; then
+    printf '%s' "$task_title"
   fi
+}
 
-  set_state_for_event
-  [ -n "$state" ] || exit 0
+# emit_hook_output <event> <additional-context> <session-title>: one object, or nothing.
+emit_hook_output() {
+  [ -n "$2$3" ] || return 0
+  "$JQ" -cn --arg event "$1" --arg context "$2" --arg title "$3" \
+    '{hookSpecificOutput: ({hookEventName: $event}
+      + (if $context != "" then {additionalContext: $context} else {} end)
+      + (if $title != "" then {sessionTitle: $title} else {} end))}'
+}
 
+# Links (task new) or creates (ad hoc, tmux only) the session's task. Prints its id.
+link_started_session() {
+  if [ -n "${CLAUDE_TASK_ID:-}" ]; then
+    run_task _link "$CLAUDE_TASK_ID" "$sid" "$(launch_dir)" >/dev/null || true
+    printf '%s' "$CLAUDE_TASK_ID"
+  elif [ -n "${TMUX_PANE:-}" ]; then
+    run_task _adhoc "$sid" "$(launch_dir)" "$(tmux_session_name)" | first_line || true
+  fi
+}
+
+on_session_start() {
+  load_manifest_lib || return 0
+  local id context="" pushed_title="" applying_source
+  id="$(link_started_session)"
+  is_task_id "$id" || return 0
+  context="$(run_task _context "$id")" || context=""
+  for applying_source in "${SESSION_TITLE_SOURCES[@]}"; do
+    if [ "$start_source" = "$applying_source" ] && read_task_fields "$id"; then
+      pushed_title="$(user_title_to_push)"
+    fi
+  done
+  emit_hook_output SessionStart "$context" "$pushed_title"
+}
+
+prompt_task_id() {
+  if [ -n "${CLAUDE_TASK_ID:-}" ]; then
+    printf '%s' "$CLAUDE_TASK_ID"
+  else
+    run_task _id-for-session "$sid" | first_line || true
+  fi
+}
+
+# A session_title (custom title) always wins; the prompt fallback only fills
+# an untitled task, whose title source then becomes haiku-pending.
+write_title_to_task() {
+  local id="$1"
+  if [ "$title_source" = claude ]; then
+    if [ "$task_title" != "$title" ]; then
+      set_task_field "$id" .title "$(json_string "$title")" || true
+    fi
+    if [ "$task_title_source" != claude ]; then
+      set_task_field "$id" .title_source '"claude"' || true
+    fi
+  elif [ "$title_source" = prompt ] && [ -z "$task_title_source" ]; then
+    set_task_field "$id" .title "$(json_string "$title")" || true
+  fi
+}
+
+haiku_title_needed() {
+  [ -z "$session_title" ] && [ -n "$prompt" ] || return 1
+  case "$task_title_source" in
+    user|haiku) return 1 ;;
+    haiku-pending)
+      [ $(($(epoch_now) - task_pending_since)) -gt "$HAIKU_PENDING_TIMEOUT_SECONDS" ] ;;
+    *) return 0 ;;
+  esac
+}
+
+# Fully detached, never waited on. Unsetting TMUX_PANE and setting
+# CLAUDE_TASK_INTERNAL keep the run from being treated as a session.
+spawn_haiku_title() {
+  local title_prompt="$TITLE_PROMPT_PREFIX${prompt:0:$HAIKU_REQUEST_MAX_CHARS}"
+  env -u TMUX_PANE CLAUDE_TASK_INTERNAL=1 nohup bash -c "$HAIKU_TITLE_SCRIPT" haiku-title \
+    "$MANIFEST_LIB" "$TASK_BIN" "$TASK_CLAUDE" "$HAIKU_MODEL" "$1" "$title_prompt" \
+    "$HAIKU_TITLE_FILTER" "$FALLBACK_TITLE_LENGTH" </dev/null >/dev/null 2>&1 &
+}
+
+# The pending marker comes first and gates the spawn, so later prompts (and a
+# failed marker write) never start a second run.
+start_haiku_title() {
+  local id="$1"
+  set_task_field "$id" .title_source '"haiku-pending"' || return 0
+  set_task_field "$id" .title_pending_since "$(epoch_now)" || true
+  spawn_haiku_title "$id"
+}
+
+on_prompt_submit() {
+  load_manifest_lib || return 0
+  local id pushed_title=""
+  id="$(prompt_task_id)"
+  is_task_id "$id" && read_task_fields "$id" || return 0
+  if [ "$task_title_source" = user ]; then
+    pushed_title="$(user_title_to_push)"
+  else
+    write_title_to_task "$id"
+    if haiku_title_needed; then start_haiku_title "$id"; fi
+  fi
+  if [ -n "$ticket" ] && [ -z "$task_ticket" ]; then
+    set_task_field "$id" .ticket "\"$ticket\"" || true
+  fi
+  emit_hook_output UserPromptSubmit "" "$pushed_title"
+}
+
+on_session_end() {
+  rm -f "$file"
+  run_task _end "$sid" >/dev/null || true
+}
+
+# Upserts the session's state file for the picker.
+record_state() {
   mkdir -p "$STATE_DIR"
   project="$(project_name)"
   prompt=""
@@ -160,6 +357,27 @@ main() {
   message=""
   if [ "$event" = "Notification" ]; then read_notification; fi
   write_state
+}
+
+main() {
+  input="$(cat)"
+  read_input_fields
+  [ -n "$sid" ] || exit 0
+  file="$STATE_DIR/$sid.json"
+
+  if [ "$event" = "SessionEnd" ]; then
+    on_session_end
+    exit 0
+  fi
+
+  set_state_for_event
+  [ -n "$state" ] || exit 0
+  # The state file comes first, so `task ls` already sees the live pane.
+  record_state
+  case "$event" in
+    SessionStart) on_session_start ;;
+    UserPromptSubmit) on_prompt_submit ;;
+  esac
 }
 
 main "$@"
