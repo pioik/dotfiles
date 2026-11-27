@@ -15,6 +15,30 @@ ID_RANDOM_BYTES=3
 DEFAULT_PRIO="medium"
 ARCHIVE_SUBDIR="archive"
 
+UNBOUNDED_ARGS=100000
+ID_PATTERN='^t-[0-9a-f]{6}$'
+# A settable path: .key, ["quoted key"] and [index] segments only, so no
+# pipes, commas, alternatives or comments can change what the filter means.
+SET_PATH_PATTERN='^(\.[A-Za-z_][A-Za-z0-9_]*|\["[^"\\]*"\]|\[[0-9]+\])+$'
+
+# manifest_require_args <usage> <minimum> <actual> [<maximum>]
+manifest_require_args() {
+  local usage="$1" minimum="$2" actual="$3" maximum="${4:-$2}"
+  if [ "$actual" -ge "$minimum" ] && [ "$actual" -le "$maximum" ]; then
+    return 0
+  fi
+  printf 'usage: %s\n' "$usage" >&2
+  return 1
+}
+
+manifest_valid_id() {
+  if [[ "${1-}" =~ $ID_PATTERN ]]; then
+    return 0
+  fi
+  printf 'invalid manifest id: %s\n' "${1-}" >&2
+  return 1
+}
+
 manifest_dir() {
   printf '%s\n' "${CLAUDE_TASKS_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/claude-tasks}"
 }
@@ -29,6 +53,7 @@ manifest_exists() {
 }
 
 manifest_new_id() {
+  manifest_require_args 'manifest_new_id' 0 "$#" || return 1
   local candidate
   while true; do
     candidate="$ID_PREFIX$(od -An -tx1 -N"$ID_RANDOM_BYTES" /dev/urandom | tr -d ' \n')"
@@ -38,6 +63,7 @@ manifest_new_id() {
 }
 
 repo_key() {
+  manifest_require_args 'repo_key <repo-dir>' 1 "$#" || return 1
   local trimmed="${1%/}"
   printf '%s\n' "${trimmed##*/}"
 }
@@ -90,7 +116,9 @@ atomic_write() {
 }
 
 manifest_get() {
+  manifest_require_args 'manifest_get <id> <jq-filter>' 2 "$#" || return 1
   local id="$1" filter="$2" file
+  manifest_valid_id "$id" || return 1
   file="$(manifest_path "$id")"
   if [ ! -f "$file" ]; then
     printf 'manifest %s not found\n' "$id" >&2
@@ -99,18 +127,30 @@ manifest_get() {
   "$JQ" -r "$filter" "$file"
 }
 
+# Runs <jq-filter> over the manifest and prints the result only when it is
+# exactly one object, so a malformed filter can never replace the manifest
+# with a scalar, a fragment or several documents.
+manifest_transform() {
+  local file="$1" filter="$2"
+  shift 2
+  "$JQ" "$@" "[ $filter ]
+    | if length == 1 and (.[0] | type) == \"object\" then .[0]
+      else error(\"manifest filter must yield exactly one object\") end" "$file"
+}
+
 # manifest_update <id> <jq-filter> [jq args...]: applies the filter under the
-# lock. The existing file is only replaced when jq succeeds.
+# lock. The file is replaced only when the transform succeeds, and never
+# recreated if it was archived while this writer waited for the lock.
 manifest_update() {
   local id="$1" filter="$2" file output status=0
   shift 2
+  manifest_valid_id "$id" || return 1
   file="$(manifest_path "$id")"
+  manifest_lock "$id" || return 1
   if [ ! -f "$file" ]; then
     printf 'manifest %s not found\n' "$id" >&2
-    return 1
-  fi
-  manifest_lock "$id" || return 1
-  if output="$("$JQ" "$@" "$filter" "$file")"; then
+    status=1
+  elif output="$(manifest_transform "$file" "$filter" "$@")"; then
     printf '%s\n' "$output" | atomic_write "$file" || status=1
   else
     status=1
@@ -120,17 +160,20 @@ manifest_update() {
 }
 
 manifest_set() {
+  manifest_require_args 'manifest_set <id> <jq-path> <json-value>' 3 "$#" || return 1
   local id="$1" path="$2" value="$3"
-  if [[ "$path" != .* ]]; then
-    printf 'manifest_set: path must start with ".": %s\n' "$path" >&2
+  if ! [[ "$path" =~ $SET_PATH_PATTERN ]]; then
+    printf 'manifest_set: unsupported path: %s\n' "$path" >&2
     return 1
   fi
-  manifest_update "$id" "$path = \$v" --argjson v "$value"
+  manifest_update "$id" "($path) = \$v" --argjson v "$value"
 }
 
 manifest_create() {
+  manifest_require_args 'manifest_create <id> <repo-dir>...' 2 "$#" "$UNBOUNDED_ARGS"|| return 1
   local id="$1" first_key main_dir key repos_json='{}'
   shift
+  manifest_valid_id "$id" || return 1
   if manifest_exists "$id"; then
     printf 'manifest %s already exists\n' "$id" >&2
     return 1
@@ -151,12 +194,14 @@ manifest_create() {
 }
 
 manifest_add_repo() {
+  manifest_require_args 'manifest_add_repo <id> <repo-dir>' 2 "$#" || return 1
   local id="$1" main_dir="$2"
   manifest_update "$id" '.repos[$key] //= {main: $main, worktree: null}' \
     --arg key "$(repo_key "$main_dir")" --arg main "${main_dir%/}"
 }
 
 manifest_link_session() {
+  manifest_require_args 'manifest_link_session <id> <session-id> <launch-dir>' 3 "$#" || return 1
   local id="$1" session_id="$2" launch_dir="$3"
   manifest_update "$id" '
     (.session_id // null) as $old
@@ -167,14 +212,25 @@ manifest_link_session() {
     --arg sid "$session_id" --arg dir "$launch_dir"
 }
 
+# Takes the writers' lock so an in-flight update cannot recreate the file.
 manifest_archive() {
-  local archive_dir
+  manifest_require_args 'manifest_archive <id>' 1 "$#" || return 1
+  local id="$1" archive_dir status=0
+  manifest_valid_id "$id" || return 1
   archive_dir="$(manifest_dir)/$ARCHIVE_SUBDIR"
-  mkdir -p "$archive_dir" || return 1
-  mv "$(manifest_path "$1")" "$archive_dir/$1.json"
+  manifest_lock "$id" || return 1
+  if [ ! -f "$(manifest_path "$id")" ]; then
+    printf 'manifest %s not found\n' "$id" >&2
+    status=1
+  else
+    mkdir -p "$archive_dir" && mv "$(manifest_path "$id")" "$archive_dir/$id.json" || status=1
+  fi
+  manifest_unlock "$id"
+  return "$status"
 }
 
 manifest_ids() {
+  manifest_require_args 'manifest_ids' 0 "$#" || return 1
   local file
   for file in "$(manifest_dir)"/*.json; do
     [ -e "$file" ] || continue
@@ -184,6 +240,7 @@ manifest_ids() {
 }
 
 manifest_find_by_session() {
+  manifest_require_args 'manifest_find_by_session <session-id>' 1 "$#" || return 1
   local id
   for id in $(manifest_ids); do
     if [ "$(manifest_get "$id" '.session_id // empty' 2>/dev/null)" = "$1" ]; then
@@ -195,6 +252,7 @@ manifest_find_by_session() {
 }
 
 manifest_all_json() {
+  manifest_require_args 'manifest_all_json' 0 "$#" || return 1
   local files=() id
   for id in $(manifest_ids); do
     files+=("$(manifest_path "$id")")

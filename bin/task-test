@@ -49,7 +49,24 @@ reset_state() {
   mkdir -p "$CLAUDE_TASKS_DIR"
 }
 
-# Prints the mtime of a path as a touch -t stamp, offset into the past.
+assert_file() {
+  local path="$1" label="$2"
+  assert_equal 'present' "$([ -e "$path" ] && echo present || echo absent)" "$label"
+}
+
+assert_no_file() {
+  local path="$1" label="$2"
+  assert_equal 'absent' "$([ -e "$path" ] && echo present || echo absent)" "$label"
+}
+
+# Runs a command, discarding output, and prints its exit status.
+status_of() {
+  local status=0
+  "$@" >/dev/null 2>&1 || status=$?
+  printf '%s\n' "$status"
+}
+
+# Prints the time <seconds_ago> seconds in the past as a touch -t stamp.
 past_stamp() {
   local seconds_ago="$1"
   if date -v-"${seconds_ago}"S "$TOUCH_STAMP_FORMAT" 2>/dev/null; then
@@ -86,7 +103,7 @@ test_create_writes_defaults() {
   assert_matches '^[0-9]+$' "$(manifest_get t-aaaaaa .created_at)" 'created_at is epoch'
   assert_equal 'false' "$(manifest_get t-aaaaaa 'has("session_id") or has("title") or has("ticket") or has("launch_dir")')" \
     'unset fields absent'
-  [ -f "$file" ]
+  assert_file "$file" 'manifest file written'
 }
 
 test_create_refuses_existing_id() {
@@ -102,8 +119,7 @@ test_create_refuses_existing_id() {
   status=0
   manifest_create t-aaaaaa /x/other 2>/dev/null || status=$?
   assert_equal '1' "$status" 'create over archived id fails'
-  assert_equal '0' "$([ -f "$CLAUDE_TASKS_DIR/t-aaaaaa.json" ] && echo 1 || echo 0)" \
-    'no active file created'
+  assert_no_file "$CLAUDE_TASKS_DIR/t-aaaaaa.json" 'no active file created'
 }
 
 test_set_and_get_roundtrip() {
@@ -147,7 +163,7 @@ test_stale_lock_is_broken() {
   manifest_set t-aaaaaa .prio '"low"' || status=$?
   assert_equal '0' "$status" 'set succeeds over stale lock'
   assert_equal 'low' "$(manifest_get t-aaaaaa .prio)" 'value written'
-  [ ! -d "$CLAUDE_TASKS_DIR/.lock.t-aaaaaa" ]
+  assert_no_file "$CLAUDE_TASKS_DIR/.lock.t-aaaaaa" 'lock released'
 }
 
 test_lock_timeout_fails_loudly() {
@@ -159,8 +175,7 @@ test_lock_timeout_fails_loudly() {
   assert_equal '1' "$status" 'non-zero on lock timeout'
   assert_matches 'manifest t-aaaaaa is locked \(.*\.lock\.t-aaaaaa\)' "$message" 'message names the lock'
   assert_equal 'medium' "$(manifest_get t-aaaaaa .prio)" 'manifest unchanged'
-  assert_equal '1' "$([ -d "$CLAUDE_TASKS_DIR/.lock.t-aaaaaa" ] && echo 1 || echo 0)" \
-    'foreign lock left alone'
+  assert_file "$CLAUDE_TASKS_DIR/.lock.t-aaaaaa" 'foreign lock left alone'
 }
 
 test_add_repo_is_idempotent() {
@@ -197,9 +212,72 @@ test_archive_moves_file() {
   reset_state
   manifest_create t-aaaaaa /x/api-server
   manifest_archive t-aaaaaa
-  [ ! -f "$CLAUDE_TASKS_DIR/t-aaaaaa.json" ]
-  assert_equal '1' "$([ -f "$CLAUDE_TASKS_DIR/archive/t-aaaaaa.json" ] && echo 1 || echo 0)" \
-    'file moved into archive'
+  assert_no_file "$CLAUDE_TASKS_DIR/t-aaaaaa.json" 'active file gone'
+  assert_file "$CLAUDE_TASKS_DIR/archive/t-aaaaaa.json" 'file moved into archive'
+}
+
+test_set_rejects_paths_that_could_replace_the_manifest() {
+  reset_state
+  manifest_create t-aaaaaa /x/api-server
+  local before path
+  before="$(cat "$CLAUDE_TASKS_DIR/t-aaaaaa.json")"
+  for path in '.repos | .x' '.prio // .x' '.prio # c' '.prio, .x' '.missing | empty' '' '.'; do
+    assert_equal '1' "$(status_of manifest_set t-aaaaaa "$path" '"v"')" "rejects path: $path"
+    assert_equal "$before" "$(cat "$CLAUDE_TASKS_DIR/t-aaaaaa.json")" "file unchanged after: $path"
+  done
+}
+
+test_update_requires_exactly_one_object() {
+  reset_state
+  manifest_create t-aaaaaa /x/api-server
+  local before
+  before="$(cat "$CLAUDE_TASKS_DIR/t-aaaaaa.json")"
+  assert_equal '1' "$(status_of manifest_update t-aaaaaa '.prio')" 'scalar result refused'
+  assert_equal '1' "$(status_of manifest_update t-aaaaaa '.prio, .id')" 'multiple results refused'
+  assert_equal '1' "$(status_of manifest_update t-aaaaaa 'empty')" 'no result refused'
+  assert_equal "$before" "$(cat "$CLAUDE_TASKS_DIR/t-aaaaaa.json")" 'file unchanged'
+}
+
+test_update_after_archive_does_not_recreate() {
+  reset_state
+  manifest_create t-aaaaaa /x/api-server
+  manifest_archive t-aaaaaa
+  assert_equal '1' "$(status_of manifest_set t-aaaaaa .prio '"low"')" 'set on archived id fails'
+  assert_no_file "$CLAUDE_TASKS_DIR/t-aaaaaa.json" 'active file not recreated'
+  assert_equal '1' "$(status_of manifest_archive t-aaaaaa)" 'archiving twice fails'
+}
+
+test_archive_respects_the_writers_lock() {
+  reset_state
+  manifest_create t-aaaaaa /x/api-server
+  mkdir "$CLAUDE_TASKS_DIR/.lock.t-aaaaaa"
+  assert_equal '1' "$(status_of manifest_archive t-aaaaaa)" 'archive fails while lock held'
+  assert_file "$CLAUDE_TASKS_DIR/t-aaaaaa.json" 'manifest stays active'
+  assert_file "$CLAUDE_TASKS_DIR/.lock.t-aaaaaa" 'foreign lock left alone'
+}
+
+test_missing_arguments_return_usage_error() {
+  reset_state
+  local message status=0
+  message="$(manifest_create t-aaaaaa 2>&1)" || status=$?
+  assert_equal '1' "$status" 'create without repo fails'
+  assert_matches 'usage: manifest_create' "$message" 'usage message printed'
+  assert_equal '1' "$(status_of manifest_set t-aaaaaa .prio)" 'set without value fails'
+  assert_equal '1' "$(status_of manifest_archive)" 'archive without id fails'
+  assert_no_file "$CLAUDE_TASKS_DIR/t-aaaaaa.json" 'nothing created'
+}
+
+test_invalid_ids_are_rejected() {
+  reset_state
+  local bad_id message status=0
+  for bad_id in '../x' 't-ZZZZZZ' 't-abc' '' 't-aaaaaa/../t-bbbbbb'; do
+    assert_equal '1' "$(status_of manifest_create "$bad_id" /x/a)" "create rejects id: $bad_id"
+    assert_equal '1' "$(status_of manifest_get "$bad_id" .id)" "get rejects id: $bad_id"
+    assert_equal '1' "$(status_of manifest_archive "$bad_id")" "archive rejects id: $bad_id"
+  done
+  message="$(manifest_set ../x .prio '"low"' 2>&1)" || status=$?
+  assert_matches 'invalid manifest id' "$message" 'message names the problem'
+  assert_no_file "$TEST_ROOT/x.json" 'no file escaped the tasks dir'
 }
 
 test_find_by_session() {
@@ -227,6 +305,12 @@ TEST_FUNCTIONS=(
   test_create_writes_defaults
   test_create_refuses_existing_id
   test_set_and_get_roundtrip
+  test_set_rejects_paths_that_could_replace_the_manifest
+  test_update_requires_exactly_one_object
+  test_update_after_archive_does_not_recreate
+  test_archive_respects_the_writers_lock
+  test_missing_arguments_return_usage_error
+  test_invalid_ids_are_rejected
   test_set_is_atomic_under_concurrent_writes
   test_stale_lock_is_broken
   test_lock_timeout_fails_loudly
