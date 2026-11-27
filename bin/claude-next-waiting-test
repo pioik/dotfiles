@@ -58,6 +58,8 @@ reset_state() {
 }
 
 # A tmux stand-in: logs argv, answers list-panes and the current-pane query.
+# The task stand-in prints the canned `task ls --json` rows, or fails like a
+# broken `task ls` when $STUB_TASK_FAIL is set.
 write_stubs() {
   cat > "$TASK_TMUX" <<'STUB'
 #!/usr/bin/env bash
@@ -74,17 +76,24 @@ printf '%s\n' "$*" >> "$PICKER_LOG"
 STUB
   cat > "$TASK_BIN" <<'STUB'
 #!/usr/bin/env bash
+if [ -n "${STUB_TASK_FAIL:-}" ]; then echo 'task: could not merge manifests' >&2; exit 1; fi
 [ "$*" = "ls --json" ] && cat "$STUB_ROWS_FILE"
 STUB
   chmod +x "$TASK_TMUX" "$CLAUDE_PICKER" "$TASK_BIN"
   export TMUX_LOG PICKER_LOG STUB_ROWS_FILE
 }
 
-# write_session <name> <pane> <state> <updated_at>
+# write_session <name> <pane> <state> <updated_at>: a state file plus the
+# unregistered `task ls --json` row it yields; like task ls, a pane missing
+# from $STUB_LIVE_PANES is no row at all.
 write_session() {
   "$JQ" -n --arg sid "$1" --arg pane "$2" --arg state "$3" --argjson updated "$4" \
     '{session_id: $sid, pane: $pane, state: $state, updated_at: $updated}' \
     > "$CLAUDE_SESSIONS_DIR/$1.json"
+  case " $STUB_LIVE_PANES " in
+    *" $2 "*) "$JQ" -cn --arg pane "$2" --arg state "$3" --argjson updated "$4" \
+      '{id: "", pane: $pane, prio: "low", state: $state, updated_at: $updated}' >> "$STUB_ROWS_FILE" ;;
+  esac
 }
 
 order() { "$NEXT_WAITING" --order | tr '\n' ' ' | sed 's/ $//'; }
@@ -104,9 +113,12 @@ test_order_ties_broken_by_older_first() {
   assert_equal '%2 %3 %1' "$(order)" 'same state sorts by updated_at ascending'
 }
 
-# task_row <pane> <prio>: a `task ls --json` row for a registered live pane.
+# task_row <pane> <prio>: registers the row of <pane> as a task with <prio>.
 task_row() {
-  "$JQ" -cn --arg pane "$1" --arg prio "$2" '{id: "t", pane: $pane, prio: $prio}' >> "$STUB_ROWS_FILE"
+  local rows
+  rows="$("$JQ" -c --arg pane "$1" --arg prio "$2" \
+    'if .pane == $pane then .id = "t-\(.pane | ltrimstr("%"))" | .prio = $prio else . end' "$STUB_ROWS_FILE")"
+  printf '%s\n' "$rows" > "$STUB_ROWS_FILE"
 }
 
 test_order_high_prio_first() {
@@ -173,6 +185,19 @@ test_empty_list_shows_message() {
   assert_equal '' "$(cat "$PICKER_LOG")" 'no jump happens'
 }
 
+test_task_ls_failure_is_reported() {
+  reset_state
+  write_session a %1 needs-you 100
+  local errors status=0
+  errors="$(STUB_TASK_FAIL=1 "$NEXT_WAITING" 2>&1 >/dev/null)" || status=$?
+  assert_equal 1 "$status" 'a failing task ls exits non-zero'
+  assert_equal 'task: could not merge manifests' "$errors" 'only the task error reaches stderr'
+  assert_contains 'display-message claude-next-waiting: task ls failed' "$(cat "$TMUX_LOG")" \
+    'the failure is shown in tmux'
+  assert_equal 0 "$(grep -c 'no Claude session is waiting' "$TMUX_LOG" || true)" \
+    'a failure is not reported as nothing waiting'
+}
+
 run_suite() {
   write_stubs
   test_order_needs_you_before_your_turn
@@ -184,6 +209,7 @@ run_suite() {
   test_wraps_around_after_last
   test_current_not_in_list_jumps_to_first
   test_empty_list_shows_message
+  test_task_ls_failure_is_reported
 }
 
 run_suite
