@@ -14,8 +14,9 @@ done
 JQ="${JQ:-/usr/bin/jq}"
 USAGE_STATUS=2
 TASK_PRIOS=(low medium high)
-TASK_TAG_NAMES=(feature debug review qrf ops renovate refinement setup devex scratch)
 ADHOC_PRIO='low'
+FILTER_FILE_NAME='claude-tasks/filter'
+EMPTY_FILTER='|'
 CLAUDE_WINDOW_NAME='claude'
 TASK_TMUX_OPTION='@claude_task'
 UUID_PATTERN='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
@@ -27,6 +28,8 @@ usage: task new [--prio low|medium|high] [--tags a,b] <repo-dir>...
        task add <repo-dir-or-key>
        task ls [--json]
        task rename <id> <title>
+       task meta <id>
+       task filter [--get]
 internal (for the Claude Code hook):
        task _set <id> <jq-path> <json-value>
        task _link <id> <session-id> <launch-dir>
@@ -95,11 +98,12 @@ require_prio() {
 }
 
 require_tag() {
-  local tag
-  for tag in "${TASK_TAG_NAMES[@]}"; do
+  local tag names
+  names="$(task_tag_names)"
+  for tag in $names; do
     [ "$1" = "$tag" ] && return 0
   done
-  printf 'task: unknown tag: %s (expected one of %s)\n' "$1" "${TASK_TAG_NAMES[*]}" >&2
+  printf 'task: unknown tag: %s (expected one of %s)\n' "$1" "${names//$'\n'/ }" >&2
   usage
 }
 
@@ -293,6 +297,51 @@ cmd_ls() {
   esac
 }
 
+# --- meta and filter -------------------------------------------------------------
+
+# meta_state_of <id>: the manifest's "<prio>|<tag>,<tag>" screen state.
+meta_state_of() {
+  manifest_query "$1" '"\(.prio // "")|\((.tags // []) | join(","))"'
+}
+
+cmd_meta() {
+  require_arg_count 1 1 "$#"
+  local id="$1" title state tags
+  title="$(manifest_query "$id" '.title // .id')" || exit 1
+  state="$(screen_run meta "meta · $title" "$(meta_state_of "$id")")" || exit 1
+  tags="$(tags_json "${state#*|}")" || exit "$?"
+  manifest_update "$id" '(if $prio != "" then .prio = $prio else . end) | .tags = $tags | .ephemeral = false' \
+    --arg prio "${state%%|*}" --argjson tags "$tags" || exit 1
+}
+
+filter_file() {
+  printf '%s/%s\n' "${XDG_CACHE_HOME:-$HOME/.cache}" "$FILTER_FILE_NAME"
+}
+
+filter_state() {
+  local file
+  file="$(filter_file)"
+  if [ -f "$file" ]; then
+    cat "$file"
+  else
+    printf '%s\n' "$EMPTY_FILTER"
+  fi
+}
+
+cmd_filter() {
+  require_arg_count 0 1 "$#"
+  local state file
+  case "${1:-}" in
+    --get) filter_state; return 0 ;;
+    '') ;;
+    *) usage ;;
+  esac
+  state="$(screen_run filter 'filter' "$(filter_state)")" || exit 1
+  file="$(filter_file)"
+  mkdir -p "$(dirname "$file")"
+  printf '%s\n' "$state" >"$file"
+}
+
 # --- rename and internal subcommands ---------------------------------------------
 
 cmd_rename() {
@@ -358,6 +407,8 @@ main() {
     add) cmd_add "$@" ;;
     ls) cmd_ls "$@" ;;
     rename) cmd_rename "$@" ;;
+    meta) cmd_meta "$@" ;;
+    filter) cmd_filter "$@" ;;
     _set) require_arg_count 3 3 "$#"; manifest_set "$@" || exit 1 ;;
     _link) require_arg_count 3 3 "$#"; manifest_link_session "$@" || exit 1 ;;
     _adhoc) cmd_adhoc "$@" ;;

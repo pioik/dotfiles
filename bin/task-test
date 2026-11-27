@@ -15,6 +15,8 @@ trap 'rm -rf "$TEST_ROOT"' EXIT
 source "$SCRIPT_DIR/lib/task-manifest.sh"
 # shellcheck source=lib/task-worktree.sh
 source "$SCRIPT_DIR/lib/task-worktree.sh"
+# shellcheck source=lib/task-screen.sh
+source "$SCRIPT_DIR/lib/task-screen.sh"
 
 CONCURRENT_WRITERS=20
 STALE_LOCK_AGE_SECONDS=60
@@ -1071,6 +1073,120 @@ Do not edit files in a main checkout. Before the first edit in a repo, run \`tas
 
 setup_git_sandbox
 
+# --- screens, filter and task meta / task filter -----------------------------------
+
+test_meta_priority_is_single_select() {
+  assert_equal 'high|' "$(screen_meta_key 'low|' h)" 'h selects high'
+  assert_equal 'low|debug' "$(screen_meta_key 'high|debug' l)" 'l replaces the priority, keeps tags'
+  assert_equal 'medium|' "$(screen_meta_key 'medium|' m)" 'selecting again keeps it'
+}
+
+test_meta_tag_toggles() {
+  assert_equal 'low|feature' "$(screen_meta_key 'low|' f)" 'tag on'
+  assert_equal 'low|feature,qrf' "$(screen_meta_key 'low|qrf' f)" 'canonical order, not key order'
+  assert_equal 'low|qrf' "$(screen_meta_key 'low|feature,qrf' f)" 'tag off'
+  assert_equal '|' "$(screen_meta_key '|scratch' x)" 'last tag off'
+}
+
+test_filter_priorities_multi_select() {
+  assert_equal 'low|' "$(screen_filter_key '|' l)" 'first prio on'
+  assert_equal 'low,high|' "$(screen_filter_key 'low|' h)" 'second prio on, canonical order'
+  assert_equal 'high|' "$(screen_filter_key 'low,high|' l)" 'prio off'
+  assert_equal 'medium|debug' "$(screen_filter_key '|debug' m)" 'tags kept'
+}
+
+test_filter_zero_clears() {
+  assert_equal '|' "$(screen_filter_key 'low,high|debug,ops' 0)" '0 clears both groups'
+}
+
+test_unknown_key_is_ignored() {
+  assert_equal 'low|debug' "$(screen_meta_key 'low|debug' z)" 'meta ignores unknown keys'
+  assert_equal 'low|debug' "$(screen_filter_key 'low|debug' z)" 'filter ignores unknown keys'
+  assert_equal 'low|debug' "$(screen_meta_key 'low|debug' 0)" 'meta ignores 0'
+}
+
+test_filter_empty_matches_all() {
+  assert_equal '0' "$(status_of filter_matches '|' low 'debug' running)" 'empty filter matches'
+  assert_equal '0' "$(status_of filter_matches '|' high '' idle)" 'empty filter matches untagged'
+}
+
+test_filter_prio_and_tag_combine_with_and() {
+  assert_equal '0' "$(status_of filter_matches 'high|debug' high 'debug' idle)" 'prio and tag match'
+  assert_equal '1' "$(status_of filter_matches 'high|debug' low 'debug' idle)" 'wrong prio fails'
+  assert_equal '1' "$(status_of filter_matches 'high|debug' high 'ops' idle)" 'wrong tag fails'
+}
+
+test_filter_tags_combine_with_or() {
+  assert_equal '0' "$(status_of filter_matches '|debug,ops' low 'ops,qrf' idle)" 'any selected tag matches'
+  assert_equal '1' "$(status_of filter_matches '|debug,ops' low 'qrf' idle)" 'no selected tag fails'
+  assert_equal '0' "$(status_of filter_matches 'low,high|' high '' idle)" 'prios combine with or'
+}
+
+test_needs_you_always_matches() {
+  assert_equal '0' "$(status_of filter_matches 'high|debug' low 'ops' needs-you)" 'needs-you bypasses the filter'
+}
+
+test_screen_run_returns_state_on_enter_and_1_on_esc() {
+  export SCREEN_TTY="$TEST_ROOT/screen.out"
+  : >"$SCREEN_TTY"
+  assert_equal 'high|feature' "$(printf 'hf\n' | screen_run meta 'meta · t' 'low|')" 'keys then enter'
+  assert_equal 'low,high|' "$(printf 'lh0lh\n' | screen_run filter filter '|')" 'filter keys then enter'
+  assert_equal '1' "$(status_of screen_run meta hdr 'low|' < <(printf 'h\e'))" 'esc returns 1'
+  assert_equal '1' "$(status_of screen_run meta hdr 'low|' < <(printf 'h\e[A'))" 'esc sequence returns 1'
+  assert_equal '1' "$(status_of screen_run meta hdr 'low|' </dev/null)" 'end of input returns 1'
+}
+
+test_screen_layout() {
+  export SCREEN_TTY="$TEST_ROOT/screen.out"
+  : >"$SCREEN_TTY"
+  printf 'mf\n' | screen_run meta 'new session · api-server, frontend' 'low|' start >/dev/null
+  local frame
+  frame="$(tail -n 11 "$SCREEN_TTY")"
+  local header_line
+  header_line="$(sed -n 1p <<<"$frame")"
+  assert_equal 'new session · api-server, frontend' "${header_line#"$SCREEN_CLEAR"}" 'header line'
+  assert_equal 'prio   [l] low   [m] medium ●   [h] high' "$(sed -n 3p <<<"$frame")" 'prio line'
+  assert_equal 'tags   [f] feature ✓   [d] debug' "$(sed -n 5p <<<"$frame")" 'first tag row with a tick'
+  assert_equal '       [r] review      [q] qrf' "$(sed -n 6p <<<"$frame")" 'aligned tag row'
+  assert_equal '       [e] refinement  [s] setup' "$(sed -n 8p <<<"$frame")" 'refinement row'
+  assert_equal '       [v] devex       [x] scratch' "$(sed -n 9p <<<"$frame")" 'last tag row'
+  assert_equal '⏎ start   esc back' "$(sed -n 11p <<<"$frame")" 'create-flow bottom line'
+  : >"$SCREEN_TTY"
+  printf 'l\n' | screen_run filter filter '|' >/dev/null
+  assert_matches 'prio   \[l\] low ✓   \[m\] medium   \[h\] high' "$(tail -n 11 "$SCREEN_TTY")" 'filter ticks priorities'
+  assert_matches '⏎ save   0 clear   esc back' "$(tail -n 11 "$SCREEN_TTY")" 'filter bottom line'
+}
+
+test_meta_command_clears_ephemeral() {
+  reset_cli_state
+  export SCREEN_TTY="$TEST_ROOT/screen.out"
+  local id
+  id="$(make_adhoc "$TEST_SESSION_ID")"
+  printf 'hdx\n' | "$TASK_BIN" meta "$id"
+  assert_equal 'high|debug,scratch|false' \
+    "$(manifest_get "$id" '[.prio, (.tags | join(",")), (.ephemeral | tostring)] | join("|")')" 'prio, tags, ephemeral written'
+  "$TASK_BIN" _end "$TEST_SESSION_ID"
+  assert_file "$CLAUDE_TASKS_DIR/$id.json" '_end keeps the edited manifest'
+  assert_equal '1' "$(status_of "$TASK_BIN" meta "$id" </dev/null)" 'end of input exits 1'
+  printf 'l\e' | "$TASK_BIN" meta "$id" >/dev/null 2>&1 || true
+  assert_equal 'high' "$(manifest_get "$id" .prio)" 'esc writes nothing'
+}
+
+test_filter_command_reads_and_writes_the_filter_file() {
+  export SCREEN_TTY="$TEST_ROOT/screen.out"
+  export XDG_CACHE_HOME="$TEST_ROOT/cache"
+  rm -rf "$XDG_CACHE_HOME"
+  assert_equal '|' "$("$TASK_BIN" filter --get)" 'default filter state'
+  printf 'hq\n' | "$TASK_BIN" filter
+  assert_equal 'high|qrf' "$("$TASK_BIN" filter --get)" 'enter saves the filter'
+  assert_file "$XDG_CACHE_HOME/claude-tasks/filter" 'filter file location'
+  printf 'l\e' | "$TASK_BIN" filter >/dev/null 2>&1 || true
+  assert_equal 'high|qrf' "$("$TASK_BIN" filter --get)" 'esc leaves the filter unchanged'
+  printf '0\n' | "$TASK_BIN" filter
+  assert_equal '|' "$("$TASK_BIN" filter --get)" '0 then enter clears'
+  unset XDG_CACHE_HOME
+}
+
 TEST_FUNCTIONS=(
   test_new_id_format
   test_repo_key_strips_trailing_slash
@@ -1137,6 +1253,19 @@ TEST_FUNCTIONS=(
   test_rename_sets_user_title_and_clears_ephemeral
   test_adhoc_and_end_lifecycle
   test_context_lists_repos_and_rule
+  test_meta_priority_is_single_select
+  test_meta_tag_toggles
+  test_filter_priorities_multi_select
+  test_filter_zero_clears
+  test_unknown_key_is_ignored
+  test_filter_empty_matches_all
+  test_filter_prio_and_tag_combine_with_and
+  test_filter_tags_combine_with_or
+  test_needs_you_always_matches
+  test_screen_run_returns_state_on_enter_and_1_on_esc
+  test_screen_layout
+  test_meta_command_clears_ephemeral
+  test_filter_command_reads_and_writes_the_filter_file
 )
 
 run_suite() {
