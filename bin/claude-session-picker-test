@@ -274,7 +274,7 @@ test_header_shows_filter() {
   local header
   header="$(STUB_FILTER='high,medium|scratch' "$PICKER" --header)"
   assert_equal 'filter: high,medium · scratch' "$(head -n1 <<<"$header")" 'header line 1 names the filter'
-  assert_contains 'alt-f filter' "$(sed -n 2p <<<"$header")" 'header line 2 lists the keys'
+  assert_contains 'ctrl-/ filter' "$(sed -n 2p <<<"$header")" 'header line 2 lists the keys'
   header="$("$PICKER" --header)"
   assert_equal 'filter: any · any' "$(head -n1 <<<"$header")" 'empty filter groups read any'
 }

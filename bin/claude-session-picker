@@ -20,13 +20,13 @@ DIRS_BIN="${CREATE_DIRS_BIN:-$SCRIPT_DIR/sessionizer-dirs}"
 # One constant per key, so swapping a key is a one-line change.
 readonly KEY_CREATE='ctrl-c'
 readonly KEY_META='ctrl-t'
-readonly KEY_FILTER='alt-f'
+readonly KEY_FILTER='ctrl-/'
 readonly KEY_OPEN_SHELL='ctrl-o'
 readonly KEY_OPEN_NVIM='ctrl-v'
 readonly KEY_OPEN_REVIEW='ctrl-r'
 readonly KEY_ADD='alt-a'
 readonly KEY_RENAME='alt-r'
-readonly KEY_PARK='alt-z'
+readonly KEY_PARK='ctrl-z'
 readonly KEY_DONE='ctrl-x'
 readonly KEY_SWEEP='alt-k'
 readonly KEY_HINTS=("enter:jump" "$KEY_CREATE:new" "$KEY_META:meta" "$KEY_FILTER:filter"
@@ -319,7 +319,7 @@ meta_task() {
   wait_for_key
 }
 
-# alt-z: `task park` for a task row.
+# ctrl-z: `task park` for a task row.
 park_task() { require_task_row "$1" || return 0; run_reporting_failure "$TASK_BIN" park "$1" || true; }
 
 usage() {
