@@ -15,19 +15,17 @@ source "$SCRIPT_DIR/lib/task-manifest.sh"
 NOW="${CLAUDE_SESSIONS_NOW:-$(date +%s)}"
 TASK_BIN="${TASK_BIN:-$SCRIPT_DIR/task}"
 TASK_FZF="${TASK_FZF:-fzf}"
-DIRS_BIN="${CREATE_DIRS_BIN:-$SCRIPT_DIR/sessionizer-dirs}"
 
 # One constant per key, so swapping a key is a one-line change.
 readonly KEY_CREATE='ctrl-c'
 readonly KEY_META='ctrl-t'
-readonly KEY_FILTER='ctrl-/'
-readonly KEY_ADD='alt-a'
-readonly KEY_RENAME='alt-r'
+readonly KEY_FILTER='ctrl-s'
+readonly KEY_RENAME='ctrl-r'
 readonly KEY_PARK='ctrl-z'
 readonly KEY_DONE='ctrl-x'
-readonly KEY_SWEEP='alt-k'
+readonly KEY_SWEEP='ctrl-l'
 readonly KEY_HINTS=("enter:jump" "$KEY_CREATE:new" "$KEY_META:meta" "$KEY_FILTER:filter"
-  "$KEY_ADD:add" "$KEY_RENAME:rename" "$KEY_PARK:park" "$KEY_DONE:done" "$KEY_SWEEP:sweep")
+  "$KEY_RENAME:rename" "$KEY_PARK:park" "$KEY_DONE:done" "$KEY_SWEEP:clean up")
 
 readonly LABEL_WIDTH=50
 readonly TAGS_WIDTH=22
@@ -233,7 +231,7 @@ done_row() {
   "$TASK_BIN" done "$id" || wait_for_key
 }
 
-# alt-k: `task sweep`, pausing when it failed or skipped a task.
+# ctrl-l (clean up): `task sweep`, pausing when it failed or skipped a task.
 sweep_tasks() {
   local output status=0
   output="$("$TASK_BIN" sweep 2>&1)" || status=$?
@@ -255,22 +253,12 @@ fzf_choice() {
   esac
 }
 
-# alt-a: pick a sessionizer dir and `task add` it to the row's task.
-add_to_task() {
-  local id="$1" dir
-  require_task_row "$id" || return 0
-  dir="$(fzf_choice --prompt 'add repo> ' < <("$DIRS_BIN"))" || { wait_for_key; return 0; }
-  dir="$(head -n1 <<<"$dir")"
-  [ -n "$dir" ] || return 0
-  CLAUDE_TASK_ID="$id" "$TASK_BIN" add "$dir" || wait_for_key
-}
-
 # The task's title, read from its manifest; empty when it cannot be read.
 task_title() {
   manifest_get "$1" '.title // ""' 2>/dev/null || true
 }
 
-# alt-r: a prompt prefilled with the current title, then `task rename`.
+# ctrl-r: a prompt prefilled with the current title, then `task rename`.
 rename_task() {
   local id="$1" title new_title
   require_task_row "$id" || return 0
@@ -297,7 +285,7 @@ meta_task() {
 park_task() { require_task_row "$1" || return 0; run_reporting_failure "$TASK_BIN" park "$1" || true; }
 
 usage() {
-  echo "usage: $(basename "$0") [--rows|--header|--create|--enter <id> <pane>|--open <shell|nvim|review> <pane>|--open-pane <kind> <pane>|--meta <id>|--add <id>|--rename <id>|--park <id>|--done <id> <pane>|--sweep|--jump <pane>]" >&2
+  echo "usage: $(basename "$0") [--rows|--header|--create|--enter <id> <pane>|--open <shell|nvim|review> <pane>|--open-pane <kind> <pane>|--meta <id>|--rename <id>|--park <id>|--done <id> <pane>|--sweep|--jump <pane>]" >&2
 }
 
 main() {
@@ -310,7 +298,6 @@ main() {
       --bind "$KEY_CREATE:become($self --create </dev/tty)" \
       --bind "$KEY_META:execute($self --meta {1})+$reload" \
       --bind "$KEY_FILTER:execute($task filter)+$reload+transform-header($self --header)" \
-      --bind "$KEY_ADD:execute($self --add {1})+$reload" \
       --bind "$KEY_RENAME:execute($self --rename {1})+$reload" \
       --bind "$KEY_PARK:execute-silent($self --park {1})+$reload" \
       --bind "$KEY_DONE:execute($self --done {1} {2})+$reload" \
@@ -326,7 +313,6 @@ case "${1:-}" in
   --open)     run_reporting_failure open_window "${2:-}" "${3:-}" ;;
   --open-pane) open_pane "${2:-}" "${3:-}" ;;
   --meta)     meta_task "${2:-}" ;;
-  --add)      add_to_task "${2:-}" ;;
   --rename)   rename_task "${2:-}" ;;
   --park)     park_task "${2:-}" ;;
   --done)     done_row "${2:-}" "${3:-}" ;;

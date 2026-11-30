@@ -25,7 +25,6 @@ export CLAUDE_TASKS_DIR="$TEST_ROOT/tasks"
 export TASK_TMUX="$TEST_ROOT/stub-tmux"
 export TASK_BIN="$TEST_ROOT/stub-task"
 export TASK_FZF="$TEST_ROOT/stub-fzf"
-export CREATE_DIRS_BIN="$TEST_ROOT/stub-dirs"
 export REVIEW_WINDOWS_SCRIPT="$TEST_ROOT/stub-review"
 unset CLAUDE_TASK_ID STUB_FILTER
 
@@ -135,11 +134,7 @@ printf '%s\n' "$*" >> "$FZF_LOG"
 cat > /dev/null
 printf '%s\n' "${STUB_FZF_CHOICE:-}"
 STUB
-  cat > "$CREATE_DIRS_BIN" <<'STUB'
-#!/usr/bin/env bash
-printf '%s\n' /some/dir
-STUB
-  chmod +x "$TASK_TMUX" "$REVIEW_WINDOWS_SCRIPT" "$TASK_BIN" "$TASK_FZF" "$CREATE_DIRS_BIN"
+  chmod +x "$TASK_TMUX" "$REVIEW_WINDOWS_SCRIPT" "$TASK_BIN" "$TASK_FZF"
   export TMUX_LOG REVIEW_LOG TASK_LOG FZF_LOG STUB_ROWS_FILE LIVE_PANE STUB_SESSION
 }
 
@@ -276,7 +271,8 @@ test_header_shows_filter() {
   local header
   header="$(STUB_FILTER='high,medium|scratch' "$PICKER" --header)"
   assert_equal 'filter: high,medium · scratch' "$(head -n1 <<<"$header")" 'header line 1 names the filter'
-  assert_contains 'ctrl-/ filter' "$(sed -n 2p <<<"$header")" 'header line 2 lists the keys'
+  assert_equal '⏎ jump  ctrl-c new  ctrl-t meta  ctrl-s filter  ctrl-r rename  ctrl-z park  ctrl-x done  ctrl-l clean up' \
+    "$(sed -n 2p <<<"$header")" 'header line 2 lists the keys'
   header="$("$PICKER" --header)"
   assert_equal 'filter: any · any' "$(head -n1 <<<"$header")" 'empty filter groups read any'
 }
@@ -355,11 +351,12 @@ test_task_keys_ignore_unregistered_rows() {
   assert_contains 'park t1' "$(cat "$TASK_LOG")" 'park on a task row calls task park'
 }
 
-test_add_runs_task_add_for_the_row() {
+# The edit guard hook adds dirs to a task; the picker binds only ctrl keys.
+test_picker_has_no_add_or_alt_keys() {
   reset_state
-  STUB_FZF_CHOICE="$TEST_ROOT/repo" "$PICKER" --add t1 < /dev/null > /dev/null
-  assert_equal "add $TEST_ROOT/repo (CLAUDE_TASK_ID=t1)" "$(cat "$TASK_LOG")" \
-    'chosen dir is added to the row task'
+  "$PICKER" < /dev/null > /dev/null
+  assert_not_contains '--add' "$(cat "$FZF_LOG")" 'no add binding'
+  assert_not_contains 'alt-' "$(cat "$FZF_LOG")" 'no alt binding'
 }
 
 test_rename_prefills_title() {
@@ -537,7 +534,7 @@ run_suite() {
   test_task_keys_ignore_unregistered_rows
   test_open_pane_opens_the_pane_task
   test_open_pane_falls_back_to_the_pane_cwd
-  test_add_runs_task_add_for_the_row
+  test_picker_has_no_add_or_alt_keys
   test_rename_prefills_title
   test_rows_use_the_full_width
   test_picker_has_no_open_keys
