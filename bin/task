@@ -548,9 +548,9 @@ cmd_context() {
        | if .plain then "\($key): plain directory \(.main) (no git)"
          else "\($key): main checkout \(.main), worktree \(.worktree // "none")" end]
     | "You are working on task \($task.id). Repos: \(join("; "))"' || exit 1
-  printf '%s\n' 'Do not edit files in a main checkout. Before the first edit in a repo, run `task add <repo>` and work in the printed path. Do not run `git worktree add` yourself. Do not start `claude` from your shell tools; it would not be part of this task.'
+  printf '%s\n' 'Do not edit files in a main checkout. Before the first edit in any directory not listed above, git repo or not, run `task add <dir>` and work in the printed path (for a directory outside git, the directory itself). Do not run `git worktree add` yourself. Do not start `claude` from your shell tools; it would not be part of this task.'
   if [ "$(manifest_query "$1" '[.repos[] | select(.plain)] | length > 0')" = true ]; then
-    printf '%s\n' 'Edit plain directories in place; they have no worktree.'
+    printf '%s\n' 'Edit the plain directories listed above in place; they have no worktree.'
   fi
 }
 

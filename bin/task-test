@@ -1182,7 +1182,7 @@ test_context_lists_repos_and_rule() {
   manifest_set t-aaaaaa .repos.frontend.worktree '"/w/frontend-t-aaaaaa"'
   local expected
   expected="You are working on task t-aaaaaa. Repos: api-server: main checkout $FIXTURE_TOPLEVEL, worktree none; frontend: main checkout $SECOND_REPO, worktree /w/frontend-t-aaaaaa
-Do not edit files in a main checkout. Before the first edit in a repo, run \`task add <repo>\` and work in the printed path. Do not run \`git worktree add\` yourself. Do not start \`claude\` from your shell tools; it would not be part of this task."
+Do not edit files in a main checkout. Before the first edit in any directory not listed above, git repo or not, run \`task add <dir>\` and work in the printed path (for a directory outside git, the directory itself). Do not run \`git worktree add\` yourself. Do not start \`claude\` from your shell tools; it would not be part of this task."
   assert_equal "$expected" "$("$TASK_BIN" _context t-aaaaaa)" 'context text'
 }
 
@@ -1193,8 +1193,8 @@ test_context_names_plain_dirs() {
   manifest_update t-aaaaaa '.repos["plain-dir"].plain = true'
   local expected
   expected="You are working on task t-aaaaaa. Repos: api-server: main checkout $FIXTURE_TOPLEVEL, worktree none; plain-dir: plain directory $PLAIN_DIR (no git)
-Do not edit files in a main checkout. Before the first edit in a repo, run \`task add <repo>\` and work in the printed path. Do not run \`git worktree add\` yourself. Do not start \`claude\` from your shell tools; it would not be part of this task.
-Edit plain directories in place; they have no worktree."
+Do not edit files in a main checkout. Before the first edit in any directory not listed above, git repo or not, run \`task add <dir>\` and work in the printed path (for a directory outside git, the directory itself). Do not run \`git worktree add\` yourself. Do not start \`claude\` from your shell tools; it would not be part of this task.
+Edit the plain directories listed above in place; they have no worktree."
   assert_equal "$expected" "$("$TASK_BIN" _context t-aaaaaa)" 'plain dir named as such, with its rule'
 }
 
