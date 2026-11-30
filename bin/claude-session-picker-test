@@ -365,15 +365,10 @@ test_rename_prefills_title() {
   assert_not_contains 'ls' "$(cat "$TASK_LOG")" 'the title is read without task ls'
 }
 
-test_dormant_preview_reads_the_manifest_only() {
+test_rows_use_the_full_width() {
   reset_state
-  write_manifest t-aaaaaa '{}'
-  local preview
-  preview="$("$PICKER" --preview t-aaaaaa '')"
-  assert_equal '' "$(cat "$TASK_LOG")" 'no task call (task ls archives and prunes)'
-  assert_equal '{"id":"t-aaaaaa","title":"Manifest title","ticket":"PLAT-7","prio":"high","tags":["debug"],"parked":true,"launch_dir":"/l","repos":{"api":{"main":"/m","worktree":"/w"}}}' \
-    "$("$JQ" -c . <<<"$preview")" 'one record: task fields and repos with their worktrees'
-  assert_equal '' "$("$PICKER" --preview '../t-aaaaaa' '' 2>/dev/null)" 'an invalid id reads nothing'
+  "$PICKER" < /dev/null > /dev/null
+  assert_not_contains '--preview' "$(cat "$FZF_LOG")" 'no preview window takes width from the rows'
 }
 
 test_open_row_falls_back_to_pane_for_unregistered() {
@@ -522,7 +517,7 @@ run_suite() {
   test_open_row_falls_back_to_pane_for_unregistered
   test_add_runs_task_add_for_the_row
   test_rename_prefills_title
-  test_dormant_preview_reads_the_manifest_only
+  test_rows_use_the_full_width
   test_open_reuses_existing_window
   test_open_creates_window_at_cwd
   test_open_review_delegates_to_review_script

@@ -87,10 +87,6 @@ map({id: (.id // ""), pane: (.pane // ""), prio: (.prio // ""), tags: (.tags // 
     (.prio | prio_rank), -.updated_at])
 | .[] | [.id, .pane, .prio, (.tags | join(",")), .state, display] | map(flat) | join("\u001f")'
 
-# What the preview of a dormant task shows from its manifest.
-readonly PREVIEW_FILTER='{id, title, ticket, prio, tags, parked, launch_dir,
-  repos: ((.repos // {}) | map_values({main, worktree}))}'
-
 # The normalized filter state "<prios>|<tags>", from one `task filter --get`.
 current_filter() {
   "$TASK_BIN" filter --get || printf '%s\n' "$EMPTY_FILTER"
@@ -130,30 +126,6 @@ header_text() {
   prios="${filter%%|*}"; tags="${filter#*|}"
   printf 'filter: %s · %s\n' "${prios:-$FILTER_ANY}" "${tags:-$FILTER_ANY}"
   key_hints
-}
-
-# stream the selected session's pane content; fzf kills this loop when the
-# cursor moves to another row, and --preview-window=follow tracks the bottom
-watch_pane() {
-  local pane="$1"
-  [ -n "$pane" ] || { echo "No pane recorded for this session."; return 0; }
-  while :; do
-    "$TASK_TMUX" capture-pane -pe -t "$pane" 2>/dev/null || { echo "Pane $pane is gone."; return 0; }
-    sleep 1
-  done
-}
-
-# A live row streams its pane; a dormant task shows its manifest's task fields
-# and repos with their worktrees. Read-only: `task ls` would archive and prune.
-preview_row() {
-  local id="$1" pane="$2"
-  if [ -n "$pane" ] || [ -z "$id" ]; then
-    watch_pane "$pane"
-    return
-  fi
-  manifest_valid_id "$id" || return 0
-  [ -f "$(manifest_path "$id")" ] || return 0
-  manifest_get "$id" "$PREVIEW_FILTER"
 }
 
 # An unregistered claude never owns the tmux session it runs in (it may be a
@@ -323,7 +295,7 @@ meta_task() {
 park_task() { require_task_row "$1" || return 0; run_reporting_failure "$TASK_BIN" park "$1" || true; }
 
 usage() {
-  echo "usage: $(basename "$0") [--rows|--header|--preview <id> <pane>|--enter <id> <pane>|--open <shell|nvim|review> <pane>|--open-row <kind> <id> <pane>|--meta <id>|--add <id>|--rename <id>|--park <id>|--done <id> <pane>|--sweep|--watch <pane>|--jump <pane>]" >&2
+  echo "usage: $(basename "$0") [--rows|--header|--enter <id> <pane>|--open <shell|nvim|review> <pane>|--open-row <kind> <id> <pane>|--meta <id>|--add <id>|--rename <id>|--park <id>|--done <id> <pane>|--sweep|--jump <pane>]" >&2
 }
 
 main() {
@@ -332,7 +304,6 @@ main() {
   printf -v task '%q' "$TASK_BIN"
   reload="reload($self --rows)"
   build_rows | "$TASK_FZF" --ansi --delimiter '\t' --with-nth=3 \
-      --preview "$self --preview {1} {2}" --preview-window 'right,50%,follow' \
       --bind "enter:become($self --enter {1} {2} </dev/tty)" \
       --bind "$KEY_CREATE:become($task create </dev/tty)" \
       --bind "$KEY_META:execute($self --meta {1})+$reload" \
@@ -351,7 +322,6 @@ main() {
 case "${1:-}" in
   --rows)     build_rows ;;
   --header)   header_text ;;
-  --preview)  preview_row "${2:-}" "${3:-}" ;;
   --enter)    enter_row "${2:-}" "${3:-}" ;;
   --open)     run_reporting_failure open_window "${2:-}" "${3:-}" ;;
   --open-row) open_row "${2:-}" "${3:-}" "${4:-}" ;;
@@ -361,7 +331,6 @@ case "${1:-}" in
   --park)     park_task "${2:-}" ;;
   --done)     done_row "${2:-}" "${3:-}" ;;
   --sweep)    sweep_tasks ;;
-  --watch)    watch_pane "${2:-}" ;;
   --jump)     jump "${2:-}" ;;
   --*)        usage; exit 2 ;;
   *)          main ;;
