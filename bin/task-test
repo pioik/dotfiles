@@ -899,6 +899,18 @@ test_add_resolves_by_pane_not_tmux_session() {
     'second pane resolves to the second manifest'
 }
 
+test_id_for_pane_resolves_the_pane_task() {
+  reset_cli_state
+  local first second
+  first="$(make_adhoc "$TEST_SESSION_ID" shared)"
+  second="$(make_adhoc "$OTHER_SESSION_ID" shared)"
+  write_state_file "$TEST_SESSION_ID" '%1' working
+  write_state_file "$OTHER_SESSION_ID" '%2' working
+  assert_equal "$first" "$("$TASK_BIN" _id-for-pane '%1')" 'first pane resolves to the first task'
+  assert_equal "$second" "$("$TASK_BIN" _id-for-pane '%2')" 'second pane resolves to the second task'
+  assert_equal '' "$("$TASK_BIN" _id-for-pane '%9')" 'a pane without a session resolves to nothing'
+}
+
 test_add_from_hand_started_claude_in_task_session() {
   reset_cli_state
   local adhoc
@@ -2037,6 +2049,7 @@ TEST_FUNCTIONS=(
   test_add_resolves_task_from_pane
   test_add_fails_without_task
   test_add_resolves_by_pane_not_tmux_session
+  test_id_for_pane_resolves_the_pane_task
   test_add_from_hand_started_claude_in_task_session
   test_add_is_idempotent_for_leased_repo
   test_add_from_linked_worktree_uses_main_checkout_key

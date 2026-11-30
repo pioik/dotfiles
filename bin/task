@@ -41,12 +41,13 @@ usage: task create
        task resume <id>
        task done <id>
        task sweep
-internal (for the Claude Code hook):
+internal (for the Claude Code hook and the picker):
        task _set <id> <jq-path> <json-value>
        task _link <id> <session-id> <launch-dir>
        task _adhoc <session-id> <cwd> <tmux-session>
        task _end <session-id>
        task _id-for-session <session-id>
+       task _id-for-pane <tmux-pane>
        task _context <id>
 EOF
   exit "$USAGE_STATUS"
@@ -222,6 +223,15 @@ cmd_new() {
 session_for_pane() {
   cat_state_files | "$JQ" -rs --arg pane "$1" \
     'map(select(.pane == $pane)) | max_by(.updated_at // 0) | .session_id // empty'
+}
+
+# _id-for-pane <pane>: the task linked to the newest Claude session in <pane>;
+# prints nothing when there is none.
+cmd_id_for_pane() {
+  require_arg_count 1 1 "$#"
+  local session_id
+  session_id="$(session_for_pane "$1")" || exit 1
+  [ -z "$session_id" ] || manifest_find_by_session "$session_id"
 }
 
 # Prints the current task's id: $CLAUDE_TASK_ID, else the manifest linked to
@@ -543,6 +553,7 @@ main() {
     _adhoc) cmd_adhoc "$@" ;;
     _end) cmd_end "$@" ;;
     _id-for-session) require_arg_count 1 1 "$#"; manifest_find_by_session "$1" ;;
+    _id-for-pane) cmd_id_for_pane "$@" ;;
     _context) cmd_context "$@" ;;
     *) usage ;;
   esac
