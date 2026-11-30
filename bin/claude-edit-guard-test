@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+# claude-edit-guard-test: feeds PreToolUse JSON to bin/claude-edit-guard with a
+# stub task binary, so the suite never touches real task state.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+GUARD="$SCRIPT_DIR/claude-edit-guard"
+JQ="${JQ:-/usr/bin/jq}"
+
+TEST_ROOT="$(mktemp -d)"
+trap 'rm -rf "$TEST_ROOT"' EXIT
+unset CLAUDE_TASK_INTERNAL
+
+SESSION_ID="claude-test"
+REASON_TEXT="/r is a main checkout. Edit /w/x instead."
+export CALL_LOG="$TEST_ROOT/calls.log"
+export TASK_BIN="$TEST_ROOT/task"
+
+failures=0
+checks=0
+
+assert_equal() {
+  local expected="$1" actual="$2" label="$3"
+  checks=$((checks + 1))
+  if [ "$expected" = "$actual" ]; then
+    printf '  ok   %s\n' "$label"
+  else
+    printf '  FAIL %s\n         expected: %s\n         actual:   %s\n' \
+      "$label" "$expected" "$actual"
+    failures=$((failures + 1))
+  fi
+}
+
+# The task stub logs its argv joined by ' | ', prints $STUB_OUTPUT and exits
+# with $STUB_STATUS.
+write_task_stub() {
+  cat >"$TASK_BIN" <<'STUB'
+#!/usr/bin/env bash
+line="$1"
+for arg in "${@:2}"; do line+=" | $arg"; done
+printf '%s\n' "$line" >>"$CALL_LOG"
+printf '%s' "${STUB_OUTPUT:-}"
+exit "${STUB_STATUS:-0}"
+STUB
+  chmod +x "$TASK_BIN"
+}
+
+reset() {
+  rm -f "$CALL_LOG"
+  : >"$CALL_LOG"
+  unset STUB_OUTPUT STUB_STATUS
+}
+
+# run_guard <tool-input-json>: the hook's stdout for an edit by $SESSION_ID.
+run_guard() {
+  "$JQ" -cn --arg sid "$SESSION_ID" --argjson input "$1" \
+    '{hook_event_name: "PreToolUse", session_id: $sid, tool_name: "Edit", tool_input: $input}' |
+    "$GUARD"
+}
+
+decision_of() {
+  "$JQ" -r '.hookSpecificOutput | "\(.permissionDecision)|\(.permissionDecisionReason)"' <<<"$1"
+}
+
+test_allowed_edit_prints_nothing() {
+  reset
+  assert_equal '' "$(run_guard '{"file_path": "/r/a.txt"}')" 'an allowed edit prints nothing'
+  assert_equal "_guard-edit | $SESSION_ID | /r/a.txt" "$(cat "$CALL_LOG")" 'task is asked about the file'
+}
+
+test_reason_denies_the_edit() {
+  reset
+  export STUB_OUTPUT="$REASON_TEXT"
+  assert_equal "deny|$REASON_TEXT" "$(decision_of "$(run_guard '{"file_path": "/r/a.txt"}')")" \
+    'the reason denies the edit'
+}
+
+test_failing_task_denies_the_edit() {
+  reset
+  export STUB_OUTPUT='task: repo key x already means /y' STUB_STATUS=1
+  assert_equal "deny|This file's directory could not join the task, so it was not edited: task: repo key x already means /y" \
+    "$(decision_of "$(run_guard '{"file_path": "/r/a.txt"}')")" 'a failed registration denies the edit'
+}
+
+test_notebook_path_is_guarded() {
+  reset
+  run_guard '{"notebook_path": "/r/n.ipynb"}' >/dev/null
+  assert_equal "_guard-edit | $SESSION_ID | /r/n.ipynb" "$(cat "$CALL_LOG")" 'NotebookEdit passes notebook_path'
+}
+
+test_missing_inputs_skip_task() {
+  reset
+  assert_equal '' "$(run_guard '{}')" 'no file path: nothing printed'
+  assert_equal '' "$(printf '{}' | "$GUARD")" 'no session id: nothing printed'
+  assert_equal '' "$(cat "$CALL_LOG")" 'task is not called'
+}
+
+test_internal_run_and_missing_task_pass() {
+  reset
+  export STUB_OUTPUT="$REASON_TEXT"
+  assert_equal '' "$(CLAUDE_TASK_INTERNAL=1 run_guard '{"file_path": "/r/a.txt"}')" 'an internal run passes'
+  assert_equal '' "$(TASK_BIN="$TEST_ROOT/no-task" run_guard '{"file_path": "/r/a.txt"}')" 'a missing task passes'
+  assert_equal '' "$(cat "$CALL_LOG")" 'task is not called'
+}
+
+write_task_stub
+test_allowed_edit_prints_nothing
+test_reason_denies_the_edit
+test_failing_task_denies_the_edit
+test_notebook_path_is_guarded
+test_missing_inputs_skip_task
+test_internal_run_and_missing_task_pass
+
+printf '\n%d checks, %d failures\n' "$checks" "$failures"
+[ "$failures" -eq 0 ]

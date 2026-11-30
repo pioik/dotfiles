@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# claude-edit-guard: PreToolUse hook for Edit, Write and NotebookEdit. Asks
+# `task _guard-edit` about the target file and denies the call with its
+# reason: an edit in a main checkout goes to the task's worktree instead, and
+# a directory that could not join the task is not edited. Sessions without a
+# task, and a missing task binary, are let through.
+set -euo pipefail
+
+# Our own background runs (the Haiku title) are never sessions.
+if [ "${CLAUDE_TASK_INTERNAL:-}" = 1 ]; then exit 0; fi
+
+JQ="${JQ:-/usr/bin/jq}"
+# Absolute by default, so a Taskwarrior `task` on PATH can never take over.
+TASK_BIN="${TASK_BIN:-$HOME/bin/task}"
+FIELD_SEPARATOR=$'\x1f'
+
+deny() {
+  "$JQ" -cn --arg reason "$1" '{hookSpecificOutput: {hookEventName: "PreToolUse",
+    permissionDecision: "deny", permissionDecisionReason: $reason}}'
+}
+
+main() {
+  local input sid file reason status=0
+  input="$(cat)"
+  IFS="$FIELD_SEPARATOR" read -r -d '' sid file < <(
+    printf '%s' "$input" | "$JQ" -j '[(.session_id // ""),
+      (.tool_input.file_path // .tool_input.notebook_path // "")] | join("\u001f")'
+  ) || true
+  [ -n "$sid" ] && [ -n "$file" ] && [ -x "$TASK_BIN" ] || exit 0
+  reason="$("$TASK_BIN" _guard-edit "$sid" "$file" 2>&1)" || status=$?
+  if [ "$status" -ne 0 ]; then
+    deny "This file's directory could not join the task, so it was not edited: $reason"
+  elif [ -n "$reason" ]; then
+    deny "$reason"
+  fi
+}
+
+main "$@"
