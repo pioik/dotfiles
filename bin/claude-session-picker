@@ -333,8 +333,8 @@ main() {
   reload="reload($self --rows)"
   build_rows | "$TASK_FZF" --ansi --delimiter '\t' --with-nth=3 \
       --preview "$self --preview {1} {2}" --preview-window 'right,50%,follow' \
-      --bind "enter:become($self --enter {1} {2})" \
-      --bind "$KEY_CREATE:become($task create)" \
+      --bind "enter:become($self --enter {1} {2} </dev/tty)" \
+      --bind "$KEY_CREATE:become($task create </dev/tty)" \
       --bind "$KEY_META:execute($self --meta {1})+$reload" \
       --bind "$KEY_FILTER:execute($task filter)+$reload+transform-header($self --header)" \
       --bind "$KEY_OPEN_SHELL:execute($self --open-row shell {1} {2})" \

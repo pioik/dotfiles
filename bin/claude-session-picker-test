@@ -482,6 +482,16 @@ test_reported_failure_escapes_hash() {
     'a # in the reason reaches tmux as ##, not a format'
 }
 
+# become() inherits the picker's stdin, the exhausted row pipe; the meta screen
+# in task create and the failed-resume pause read keys from stdin and would see
+# end of input at once.
+test_become_binds_hand_over_the_terminal() {
+  reset_state
+  "$PICKER" < /dev/null > /dev/null
+  assert_contains 'create </dev/tty)' "$(cat "$FZF_LOG")" 'task create reads keys from the terminal'
+  assert_contains '{2} </dev/tty)' "$(cat "$FZF_LOG")" 'enter reads keys from the terminal'
+}
+
 test_unknown_option_prints_usage_and_exits_2() {
   reset_state
   local status=0 errors
@@ -522,6 +532,7 @@ run_suite() {
   test_new_window_failure_names_new_window
   test_open_failure_is_shown_via_tmux_message
   test_reported_failure_escapes_hash
+  test_become_binds_hand_over_the_terminal
   test_unknown_option_prints_usage_and_exits_2
 }
 
