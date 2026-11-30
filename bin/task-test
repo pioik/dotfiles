@@ -2002,6 +2002,16 @@ test_end_releases_adhoc_worktrees_in_background() {
   assert_file "$worktree" 'a kept task keeps its worktree'
 }
 
+test_ls_releases_worktrees_of_dead_adhoc_tasks() {
+  reset_cli_state
+  local id worktree
+  id="$(make_adhoc "$TEST_SESSION_ID" work)"
+  worktree="$(lease_via_cli "$id" api-server)"
+  STUB_LIVE_PANES='' "$TASK_BIN" ls --json >/dev/null
+  assert_file "$CLAUDE_TASKS_DIR/archive/$id.json" 'the dead ad hoc task is archived'
+  assert_equal '0' "$(status_of wait_until_gone "$worktree")" 'and its worktree released in the background'
+}
+
 # sweep_task <id> <tags-json> [<session-id> <pane> <state>]
 sweep_task() {
   manifest_create "$1" "$FIXTURE_TOPLEVEL"
@@ -2203,6 +2213,7 @@ TEST_FUNCTIONS=(
   test_done_releases_every_repo
   test_done_reports_saved_detached_commits
   test_end_releases_adhoc_worktrees_in_background
+  test_ls_releases_worktrees_of_dead_adhoc_tasks
   test_sweep_only_scratch_and_inactive
   test_sweep_releases_orphaned_worktrees
   test_sweep_processes_its_host_session_last

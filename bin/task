@@ -332,8 +332,11 @@ argument_is_repo_dir() {
   [ -d "$argument" ]
 }
 
+# An ad hoc task whose session died without SessionEnd is archived here, so
+# its worktrees are released here too. sweep releases orphans itself.
 cmd_ls() {
   require_arg_count 0 1 "$#"
+  LS_ON_ARCHIVE=release_orphans_in_background
   case "${1:-}" in
     --json) ls_json ;;
     '') ls_table ;;
@@ -540,8 +543,12 @@ cmd_end() {
   [ -n "$id" ] || return 0
   if [ "$(manifest_get "$id" '.ephemeral == true')" = 'true' ]; then
     manifest_archive "$id" || exit 1
-    nohup "$0" _release-orphans "$id" </dev/null >/dev/null 2>&1 &
+    release_orphans_in_background "$id"
   fi
+}
+
+release_orphans_in_background() {
+  nohup "$0" _release-orphans "$1" </dev/null >/dev/null 2>&1 &
 }
 
 # _release-orphans [<id>]: releases the leased worktrees no open task points at.

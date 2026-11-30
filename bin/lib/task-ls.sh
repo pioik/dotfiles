@@ -10,6 +10,9 @@ source "${BASH_SOURCE[0]%/*}/task-manifest.sh"
 TASK_TMUX="${TASK_TMUX:-tmux}"
 SNIPPET_MAX_LENGTH=60
 STATE_SESSION_ID_PATTERN='^[A-Za-z0-9_-]+$'
+# A command run with the id of each ephemeral manifest ls_json archives;
+# none by default.
+LS_ON_ARCHIVE="${LS_ON_ARCHIVE:-}"
 
 # jq helper: the manifest's repo keys, primary first, then insertion order.
 JQ_REPO_KEYS='def repo_keys: .primary as $primary
@@ -86,6 +89,14 @@ prune_state_file() {
   [[ "$1" =~ $STATE_SESSION_ID_PATTERN ]] && rm -f "$(sessions_dir)/$1.json"
 }
 
+archive_orphaned_ephemeral() {
+  if ! manifest_archive "$1"; then
+    printf 'task: could not archive %s\n' "$1" >&2
+    return 0
+  fi
+  [ -z "$LS_ON_ARCHIVE" ] || "$LS_ON_ARCHIVE" "$1"
+}
+
 # Archives orphaned ephemeral manifests and deletes orphaned state files (only
 # when tmux listed its panes, so a tmux hiccup archives and deletes nothing), then prints
 # one JSON row per line.
@@ -99,7 +110,7 @@ ls_json() {
   fi
   while IFS=$'\t' read -r kind payload; do
     case "$kind" in
-      archive) manifest_archive "$payload" || printf 'task: could not archive %s\n' "$payload" >&2 ;;
+      archive) archive_orphaned_ephemeral "$payload" ;;
       row) rows+=("$payload") ;;
       prune) prune_state_file "$payload" || printf 'task: could not delete the state file of %s\n' "$payload" >&2 ;;
     esac
