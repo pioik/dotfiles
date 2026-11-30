@@ -2,7 +2,7 @@
 
 One line per item: `<item>: yes|no — <evidence> — <consequence for tasks N>`.
 
-- shift-enter reaches fzf in a tmux popup: no — fzf 0.74.5 rejects the key name (`unsupported key: shift-enter`) — Task 12 keeps `alt-enter` for the quick scratch task.
+- shift-enter reaches fzf in a tmux popup: no — fzf 0.74.5 rejects the key name (`unsupported key: shift-enter`) (`ctrl-enter` likewise); the `alt-enter` fallback is taken by the OS — Task 12 uses `ctrl-s` for the quick scratch task (user's choice).
 - ctrl-/ reaches fzf in a popup: yes — `fzf --expect=ctrl-/,ctrl-z` in `tmux display-popup` printed `ctrl-/` on a live keypress — Task 14 uses `ctrl-/` for the filter.
 - ctrl-z reaches fzf in a popup: yes — the same probe printed `ctrl-z` — Task 14 uses `ctrl-z` for park.
 - `session_title` in hook input: yes, custom titles only — present on UserPromptSubmit after `/rename foo` (`"session_title":"foo"`) and on SessionStart with source `clear`/`resume`; never on Stop or SessionEnd. Claude's automatic title is not passed to hooks (it is only in the transcript as `ai-title`) — Task 3 records custom titles as `claude` and falls back to the prompt; Task 10 needs the detached Haiku title run.
