@@ -45,6 +45,7 @@ internal (for the Claude Code hook and the picker):
        task _link <id> <session-id> <launch-dir>
        task _adhoc <session-id> <cwd> <tmux-session>
        task _end <session-id>
+       task _release-orphans [<id>]
        task _id-for-session <session-id>
        task _id-for-pane <tmux-pane>
        task _context <id>
@@ -298,7 +299,7 @@ ensure_worktree() {
     return 0
   fi
   # A recorded but vanished worktree: prune its registration before re-leasing.
-  [ -z "$existing" ] || worktree_remove "$main" "$existing" || return 1
+  [ -z "$existing" ] || git -C "$main" worktree prune || return 1
   lease="$(worktree_lease "$main" "$id")" || return 1
   path="${lease%%$'\t'*}"
   start="${lease#*$'\t'}"
@@ -528,7 +529,10 @@ cmd_adhoc() {
   printf '%s\n' "$id"
 }
 
-# _end <session-id>: archives the session's manifest if it is still ephemeral.
+# _end <session-id>: an ad hoc task that is still ephemeral ends with its
+# session. Its manifest is archived at once; its worktrees, orphans from then
+# on, are released in the background, so SessionEnd never waits on removing
+# a large tree.
 cmd_end() {
   require_arg_count 1 1 "$#"
   local id
@@ -536,7 +540,14 @@ cmd_end() {
   [ -n "$id" ] || return 0
   if [ "$(manifest_get "$id" '.ephemeral == true')" = 'true' ]; then
     manifest_archive "$id" || exit 1
+    nohup "$0" _release-orphans "$id" </dev/null >/dev/null 2>&1 &
   fi
+}
+
+# _release-orphans [<id>]: releases the leased worktrees no open task points at.
+cmd_release_orphans() {
+  require_arg_count 0 1 "$#"
+  release_orphans "$@"
 }
 
 # --- edit guard ------------------------------------------------------------------
@@ -680,6 +691,7 @@ main() {
     _link) require_arg_count 3 3 "$#"; manifest_link_session "$@" || exit 1 ;;
     _adhoc) cmd_adhoc "$@" ;;
     _end) cmd_end "$@" ;;
+    _release-orphans) cmd_release_orphans "$@" ;;
     _id-for-session) require_arg_count 1 1 "$#"; manifest_find_by_session "$1" ;;
     _id-for-pane) cmd_id_for_pane "$@" ;;
     _context) cmd_context "$@" ;;

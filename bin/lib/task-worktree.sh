@@ -1,26 +1,21 @@
 #!/usr/bin/env bash
 # task-worktree.sh: sourced library that leases one git worktree per repo per
-# task and decides whether removing it could lose work. Never sets shell
-# options or exits the caller; functions return non-zero instead.
+# task and releases it again. Never sets shell options or exits the caller;
+# functions return non-zero instead.
 #
 # Layout: ${CLAUDE_WORKTREES_ROOT:-$HOME/.claude-worktrees}/<repo-key>-<id>
 #
-# Safety is deliberately conservative: anything the rule cannot prove safe,
-# including a failing git command, counts as unsafe.
+# Releasing discards uncommitted work by design; commits are never lost.
 
 # shellcheck source=task-manifest.sh
 source "${BASH_SOURCE[0]%/*}/task-manifest.sh"
 
-TASK_GLAB="${TASK_GLAB:-glab}"
 # Same order as review-locally's open-review-windows.sh.
 WORKTREE_DEFAULT_BRANCH_CANDIDATES=(origin/main origin/master main master)
 WORKTREE_REMOTE='origin'
-UPSTREAM_GONE='[gone]'
-
-UNSAFE_MISSING='missing'
-UNSAFE_DIRTY='dirty'
-UNSAFE_UNPUSHED='unpushed'
-UNSAFE_UNKNOWN='unknown'
+WORKTREE_SAVE_BRANCH_PREFIX='task/'
+# A leased dir's name, <repo-key>-<id>, with the id captured.
+WORKTREE_DIR_ID_PATTERN='-(t-[0-9a-f]{6})$'
 
 worktree_root() {
   printf '%s\n' "${CLAUDE_WORKTREES_ROOT:-$HOME/.claude-worktrees}"
@@ -107,96 +102,66 @@ worktree_is_top_level() {
   [ "$inside" = 'true' ] && [ -z "$prefix" ]
 }
 
-# Prints every local change, untracked files and submodule changes included.
-# The explicit flags override user config such as status.showUntrackedFiles=no
-# or submodule.<name>.ignore=all, which would otherwise hide work.
-worktree_local_changes() {
-  git -C "$1" status --porcelain --untracked-files=all --ignore-submodules=none
+# worktree_save_detached <worktree> <id>: commits that only a detached HEAD
+# reaches would be lost with the worktree, so such a HEAD gets the branch
+# task/<id>, which is printed. Nothing is done for a HEAD on a branch, or one
+# that a branch, tag or remote-tracking ref contains.
+worktree_save_detached() {
+  local worktree="$1" branch="$WORKTREE_SAVE_BRANCH_PREFIX$2" containing
+  git -C "$worktree" symbolic-ref -q HEAD >/dev/null && return 0
+  containing="$(git -C "$worktree" for-each-ref --count=1 --contains HEAD --format='%(refname)' \
+    refs/heads refs/tags refs/remotes)" || return 1
+  [ -z "$containing" ] || return 0
+  git -C "$worktree" branch "$branch" HEAD || return 1
+  printf '%s\n' "$branch"
 }
 
-# Refuses (non-zero, message) unless the worktree is provably clean right now.
-worktree_require_clean() {
-  local worktree="$1" changes
-  if ! worktree_is_top_level "$worktree" || ! changes="$(worktree_local_changes "$worktree")"; then
-    printf 'refusing to remove %s: cannot check it for local changes\n' "$worktree" >&2
-    return 1
-  fi
-  if [ -n "$changes" ]; then
-    printf 'refusing to remove %s: %s\n' "$worktree" "$UNSAFE_DIRTY" >&2
-    return 1
-  fi
-}
-
-# Rule 4: the branch's upstream was deleted and glab reports a merged MR from
-# that branch whose head is exactly HEAD. glab's text output prints a "no
-# merged merge requests" sentence on stdout, so only parsed JSON counts.
-worktree_merged_after_upstream_gone() {
-  local worktree="$1" head="$2" branch track merge_requests
-  branch="$(git -C "$worktree" symbolic-ref -q --short HEAD)" || return 1
-  track="$(git -C "$worktree" for-each-ref --format='%(upstream:track)' "refs/heads/$branch")" || return 1
-  [ "$track" = "$UPSTREAM_GONE" ] || return 1
-  merge_requests="$(cd "$worktree" &&
-    "$TASK_GLAB" mr list --merged --source-branch "$branch" --output json 2>/dev/null)" || return 1
-  "$JQ" -e --arg branch "$branch" --arg head "$head" \
-    'type == "array" and any(.[]; .state == "merged" and .source_branch == $branch and .sha == $head)' \
-    <<<"$merge_requests" >/dev/null 2>&1
-}
-
-# Prints the first reason that applies, or nothing when safe. Returns
-# non-zero when a check cannot be answered.
-worktree_first_unsafe_reason() {
-  local worktree="$1" start="$2" status head remote_branches
-  if [ ! -d "$worktree" ]; then
-    printf '%s\n' "$UNSAFE_MISSING"
-    return 0
-  fi
-  worktree_is_top_level "$worktree" || return 1
-  status="$(worktree_local_changes "$worktree")" || return 1
-  if [ -n "$status" ]; then
-    printf '%s\n' "$UNSAFE_DIRTY"
-    return 0
-  fi
-  head="$(git -C "$worktree" rev-parse --verify HEAD)" || return 1
-  [ "$head" = "$start" ] && return 0
-  remote_branches="$(git -C "$worktree" branch -r --contains "$head")" || return 1
-  [ -n "$remote_branches" ] && return 0
-  worktree_merged_after_upstream_gone "$worktree" "$head" && return 0
-  printf '%s\n' "$UNSAFE_UNPUSHED"
-}
-
-# worktree_unsafe_reason <worktree> <start-commit>: a query (no fetch). Safe:
-# prints nothing, returns 0. Unsafe: prints missing|dirty|unpushed|unknown
-# and returns 1. Callers must treat any non-zero status as unsafe.
-# Run worktree_refresh_remote first: the "pushed" rule trusts the local
-# remote-tracking refs, and a deleted upstream only shows as gone after a prune.
-worktree_unsafe_reason() {
-  local reason
-  if ! manifest_require_args 'worktree_unsafe_reason <worktree> <start-commit>' 2 "$#"; then
-    printf '%s\n' "$UNSAFE_UNKNOWN"
-    return 1
-  fi
-  reason="$(worktree_first_unsafe_reason "$1" "$2")" || reason="$UNSAFE_UNKNOWN"
-  [ -z "$reason" ] && return 0
-  printf '%s\n' "$reason"
-  return 1
-}
-
-# The command half of the safety check: updates remote-tracking refs so a
-# deleted upstream shows as gone.
-worktree_refresh_remote() {
-  manifest_require_args 'worktree_refresh_remote <worktree>' 1 "$#" || return 1
-  git -C "$1" fetch --quiet --prune
-}
-
-# Never forces. Re-checks for local changes itself right before removing,
-# because git's own guard honors config that can hide untracked files.
-worktree_remove() {
-  manifest_require_args 'worktree_remove <main-dir> <worktree>' 2 "$#" || return 1
-  local main_dir="$1" worktree="$2"
+# worktree_release <main-dir> <worktree> <id>: removes the worktree for good.
+# Uncommitted changes and untracked and ignored files go with it; commits
+# stay on their branch, or on task/<id> for a detached HEAD ("saved <branch>"
+# is printed). A missing dir only prunes its registration.
+worktree_release() {
+  manifest_require_args 'worktree_release <main-dir> <worktree> <id>' 3 "$#" || return 1
+  local main_dir="$1" worktree="$2" id="$3" branch
   if [ ! -e "$worktree" ]; then
     git -C "$main_dir" worktree prune
     return
   fi
-  worktree_require_clean "$worktree" || return 1
-  git -C "$main_dir" worktree remove "$worktree"
+  if ! worktree_is_top_level "$worktree"; then
+    printf 'refusing to remove %s: it is not the top of a git worktree\n' "$worktree" >&2
+    return 1
+  fi
+  if ! branch="$(worktree_save_detached "$worktree" "$id")"; then
+    printf 'refusing to remove %s: could not save its commits on %s%s\n' \
+      "$worktree" "$WORKTREE_SAVE_BRANCH_PREFIX" "$id" >&2
+    return 1
+  fi
+  [ -z "$branch" ] || printf 'saved %s\n' "$branch"
+  git -C "$main_dir" worktree remove --force "$worktree"
+}
+
+# worktree_main_dir <worktree>: the main checkout the linked worktree belongs to.
+worktree_main_dir() {
+  local common
+  if ! common="$(git -C "$1" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)"; then
+    printf 'cannot find the main checkout of %s: it is not a git worktree\n' "$1" >&2
+    return 1
+  fi
+  if [ "${common##*/}" != .git ]; then
+    printf 'cannot find the main checkout of %s: its git dir is %s\n' "$1" "$common" >&2
+    return 1
+  fi
+  printf '%s\n' "${common%/.git}"
+}
+
+# worktree_orphans [<id>]: "<id>\t<path>" for each leased worktree dir (of
+# <id> only, when given) whose task has no active manifest any more.
+worktree_orphans() {
+  local path id
+  for path in "$(worktree_root)"/*; do
+    [ -d "$path" ] && [[ "${path##*/}" =~ $WORKTREE_DIR_ID_PATTERN ]] || continue
+    id="${BASH_REMATCH[1]}"
+    [ -z "${1:-}" ] || [ "$id" = "$1" ] || continue
+    [ -f "$(manifest_path "$id")" ] || printf '%s\t%s\n' "$id" "$path"
+  done
 }

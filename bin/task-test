@@ -352,7 +352,7 @@ test_all_json_lists_active_only() {
 FIXTURE_REPO_KEY='api-server'
 FIXTURE_TASK_ID='t-aaaaaa'
 FIXTURE_BRANCH='feat/x'
-NO_MERGED_MR_TEXT='No merged merge requests match your search in group/api-server.'
+DETACHED_WAIT_STEPS=50
 
 # Isolates git from the user's global and system config (hooks, signing, ...).
 setup_git_sandbox() {
@@ -364,44 +364,16 @@ setup_git_sandbox() {
   git config --global commit.gpgsign false
   git config --global protocol.file.allow always
   git config --global advice.detachedHead false
-  write_glab_stubs
-}
-
-# Stubs log their arguments and cwd to $GLAB_LOG. The merged stub reports one
-# merged MR for the requested branch at $STUB_MR_SHA (default: the cwd's HEAD).
-write_glab_stubs() {
-  local stub_dir="$TEST_ROOT/stubs"
-  export GLAB_LOG="$TEST_ROOT/glab.log"
-  mkdir -p "$stub_dir"
-  cat >"$stub_dir/glab-merged" <<'STUB'
-#!/usr/bin/env bash
-printf '%s|%s\n' "$PWD" "$*" >>"$GLAB_LOG"
-branch=''
-while [ "$#" -gt 0 ]; do
-  [ "$1" = '--source-branch' ] && branch="$2"
-  shift
-done
-sha="${STUB_MR_SHA:-$(git rev-parse HEAD)}"
-printf '[{"iid":1,"state":"merged","source_branch":"%s","sha":"%s"}]\n' "$branch" "$sha"
-STUB
-  printf '#!/usr/bin/env bash\nprintf "%%s|%%s\\n" "$PWD" "$*" >>"$GLAB_LOG"\nprintf "[]\\n"\n' \
-    >"$stub_dir/glab-none"
-  printf '#!/usr/bin/env bash\nprintf "%%s\\n\\n\\n" "%s"\n' "$NO_MERGED_MR_TEXT" >"$stub_dir/glab-text"
-  printf '#!/usr/bin/env bash\nexit 1\n' >"$stub_dir/glab-failing"
-  chmod +x "$stub_dir"/glab-*
-  GLAB_STUB_DIR="$stub_dir"
 }
 
 # A bare origin with one commit on main, and a clone of it at $FIXTURE_MAIN.
 reset_git_fixture() {
   local base="$TEST_ROOT/git"
-  rm -rf "$base" "$GLAB_LOG"
+  rm -rf "$base"
   mkdir -p "$base"
   FIXTURE_ORIGIN="$base/origin.git"
   FIXTURE_MAIN="$base/$FIXTURE_REPO_KEY"
   export CLAUDE_WORKTREES_ROOT="$base/worktrees"
-  export TASK_GLAB="$GLAB_STUB_DIR/glab-none"
-  unset STUB_MR_SHA
   git init -q --bare "$FIXTURE_ORIGIN"
   git clone -q "$FIXTURE_ORIGIN" "$FIXTURE_MAIN" 2>/dev/null
   commit_file "$FIXTURE_MAIN" README
@@ -422,26 +394,6 @@ lease_fixture_worktree() {
   output="$(worktree_lease "$FIXTURE_MAIN" "$FIXTURE_TASK_ID")"
   LEASED_PATH="${output%%$'\t'*}"
   LEASED_START="${output#*$'\t'}"
-}
-
-# Commits on a new branch in the leased worktree and pushes it upstream.
-push_fixture_branch() {
-  git -C "$LEASED_PATH" switch -q -c "$FIXTURE_BRANCH"
-  commit_file "$LEASED_PATH" feature
-  git -C "$LEASED_PATH" push -q -u origin "$FIXTURE_BRANCH" 2>/dev/null
-}
-
-# Simulates a merged MR whose source branch was deleted on the remote.
-delete_fixture_branch_on_origin() {
-  git -C "$FIXTURE_ORIGIN" branch -q -D "$FIXTURE_BRANCH"
-  worktree_refresh_remote "$LEASED_PATH"
-}
-
-# Prints "<status>:<reason>" for worktree_unsafe_reason.
-unsafe_verdict() {
-  local reason status=0
-  reason="$(worktree_unsafe_reason "$@" 2>/dev/null)" || status=$?
-  printf '%s:%s\n' "$status" "$reason"
 }
 
 registered_worktree_count() {
@@ -550,157 +502,116 @@ test_lease_rejects_invalid_id() {
   assert_no_file "$CLAUDE_WORKTREES_ROOT" 'nothing created'
 }
 
-# Removes every remote-tracking ref, so no remote branch contains any commit.
-forget_remote_branches() {
-  git -C "$FIXTURE_MAIN" for-each-ref --format='delete %(refname)' refs/remotes |
-    git -C "$FIXTURE_MAIN" update-ref --no-deref --stdin
+# Prints "<status>:<output>" for worktree_release of the leased worktree.
+release_verdict() {
+  local output status=0
+  output="$(worktree_release "$FIXTURE_MAIN" "$LEASED_PATH" "$FIXTURE_TASK_ID" 2>&1)" || status=$?
+  printf '%s:%s\n' "$status" "$output"
 }
 
-test_safe_when_untouched() {
+# A detached commit whose save branch task/<id> already points elsewhere, so
+# releasing <worktree> cannot keep the commit.
+block_release() {
+  commit_file "$1" stuck
+  git -C "$1" branch -q "task/$2" HEAD~1
+}
+
+test_release_removes_an_untouched_worktree() {
   reset_git_fixture
   lease_fixture_worktree
-  forget_remote_branches
-  assert_equal '' "$(git -C "$LEASED_PATH" branch -r --contains HEAD)" 'no remote branch contains start'
-  assert_equal '0:' "$(unsafe_verdict "$LEASED_PATH" "$LEASED_START")" 'HEAD at start is safe on its own'
+  assert_equal '0:' "$(release_verdict)" 'released without a saved branch'
+  assert_no_file "$LEASED_PATH" 'dir gone'
+  assert_equal '1' "$(registered_worktree_count)" 'registration gone'
+  assert_equal '' "$(git -C "$FIXTURE_MAIN" branch --list 'task/*')" 'a HEAD origin contains needs no branch'
 }
 
-test_safe_when_pushed() {
-  reset_git_fixture
-  lease_fixture_worktree
-  push_fixture_branch
-  assert_equal '0:' "$(unsafe_verdict "$LEASED_PATH" "$LEASED_START")" 'pushed branch is safe'
-}
-
-test_safe_when_upstream_gone_and_mr_merged() {
-  reset_git_fixture
-  lease_fixture_worktree
-  push_fixture_branch
-  delete_fixture_branch_on_origin
-  export TASK_GLAB="$GLAB_STUB_DIR/glab-merged"
-  assert_equal '0:' "$(unsafe_verdict "$LEASED_PATH" "$LEASED_START")" 'merged MR makes it safe'
-  assert_matches "--merged" "$(cat "$GLAB_LOG")" 'glab asked for merged MRs'
-  assert_matches "--source-branch $FIXTURE_BRANCH" "$(cat "$GLAB_LOG")" 'glab filtered by branch'
-  assert_matches "^$(cd "$LEASED_PATH" && pwd)\|" "$(cat "$GLAB_LOG")" 'glab ran inside the worktree'
-}
-
-test_unsafe_when_upstream_gone_and_no_mr() {
-  reset_git_fixture
-  lease_fixture_worktree
-  push_fixture_branch
-  delete_fixture_branch_on_origin
-  assert_equal '1:unpushed' "$(unsafe_verdict "$LEASED_PATH" "$LEASED_START")" 'no MR is unpushed'
-  export TASK_GLAB="$GLAB_STUB_DIR/glab-text"
-  assert_equal '1:unpushed' "$(unsafe_verdict "$LEASED_PATH" "$LEASED_START")" \
-    'glab "no merged MRs" text is not a merged MR'
-  export TASK_GLAB="$GLAB_STUB_DIR/glab-failing"
-  assert_equal '1:unpushed' "$(unsafe_verdict "$LEASED_PATH" "$LEASED_START")" 'failing glab is unpushed'
-}
-
-test_unsafe_when_commits_follow_the_merged_mr() {
-  reset_git_fixture
-  lease_fixture_worktree
-  push_fixture_branch
-  export STUB_MR_SHA
-  STUB_MR_SHA="$(git -C "$LEASED_PATH" rev-parse HEAD)"
-  delete_fixture_branch_on_origin
-  commit_file "$LEASED_PATH" after-merge
-  export TASK_GLAB="$GLAB_STUB_DIR/glab-merged"
-  assert_equal '1:unpushed' "$(unsafe_verdict "$LEASED_PATH" "$LEASED_START")" \
-    'local commits after the merged MR are unpushed'
-}
-
-test_unsafe_when_dirty() {
+test_release_discards_uncommitted_work() {
   reset_git_fixture
   lease_fixture_worktree
   printf 'edit\n' >>"$LEASED_PATH/README"
-  assert_equal '1:dirty' "$(unsafe_verdict "$LEASED_PATH" "$LEASED_START")" 'modified file is dirty'
+  printf 'scratch\n' >"$LEASED_PATH/notes.txt"
+  assert_equal '0:' "$(release_verdict)" 'a dirty worktree is released'
+  assert_no_file "$LEASED_PATH" 'its changes are gone with it'
+  assert_equal '1' "$(registered_worktree_count)" 'registration gone'
 }
 
-test_unsafe_when_untracked_file() {
+test_release_keeps_commits_on_their_branch() {
   reset_git_fixture
   lease_fixture_worktree
-  printf 'new\n' >"$LEASED_PATH/notes.txt"
-  assert_equal '1:dirty' "$(unsafe_verdict "$LEASED_PATH" "$LEASED_START")" 'untracked file is dirty'
+  git -C "$LEASED_PATH" switch -q -c local-only
+  commit_file "$LEASED_PATH" branch-work
+  local head
+  head="$(git -C "$LEASED_PATH" rev-parse HEAD)"
+  assert_equal '0:' "$(release_verdict)" 'an unpushed branch is released'
+  assert_equal "$head" "$(git -C "$FIXTURE_MAIN" rev-parse local-only)" 'the branch keeps its commit'
 }
 
-test_unsafe_when_untracked_hidden_by_config() {
-  reset_git_fixture
-  lease_fixture_worktree
-  git -C "$FIXTURE_MAIN" config status.showUntrackedFiles no
-  printf 'new\n' >"$LEASED_PATH/notes.txt"
-  assert_equal '1:dirty' "$(unsafe_verdict "$LEASED_PATH" "$LEASED_START")" \
-    'untracked file is dirty despite status.showUntrackedFiles=no'
-}
-
-test_unsafe_when_submodule_change_hidden_by_config() {
-  reset_git_fixture
-  lease_fixture_worktree
-  git -C "$LEASED_PATH" submodule add -q "$FIXTURE_ORIGIN" sub 2>/dev/null
-  git -C "$LEASED_PATH" commit -q -m 'add submodule'
-  git -C "$LEASED_PATH" config submodule.sub.ignore all
-  printf 'edit\n' >>"$LEASED_PATH/sub/README"
-  assert_equal '1:dirty' "$(unsafe_verdict "$LEASED_PATH" "$LEASED_START")" \
-    'submodule change is dirty despite submodule.<name>.ignore=all'
-}
-
-test_unsafe_when_local_commit_unpushed() {
+test_release_saves_detached_commits() {
   reset_git_fixture
   lease_fixture_worktree
   commit_file "$LEASED_PATH" detached-work
-  assert_equal '1:unpushed' "$(unsafe_verdict "$LEASED_PATH" "$LEASED_START")" 'detached commit is unpushed'
-  git -C "$LEASED_PATH" switch -q -c local-only
-  commit_file "$LEASED_PATH" branch-work
-  assert_equal '1:unpushed' "$(unsafe_verdict "$LEASED_PATH" "$LEASED_START")" 'branch without upstream is unpushed'
+  local head
+  head="$(git -C "$LEASED_PATH" rev-parse HEAD)"
+  assert_equal "0:saved task/$FIXTURE_TASK_ID" "$(release_verdict)" 'reports the saved branch'
+  assert_equal "$head" "$(git -C "$FIXTURE_MAIN" rev-parse "task/$FIXTURE_TASK_ID")" 'the branch holds the commit'
+  assert_no_file "$LEASED_PATH" 'dir gone'
 }
 
-test_safe_rule_errors_are_unsafe() {
+test_release_keeps_worktree_it_cannot_save() {
+  reset_git_fixture
+  lease_fixture_worktree
+  block_release "$LEASED_PATH" "$FIXTURE_TASK_ID"
+  local verdict
+  verdict="$(release_verdict)"
+  assert_matches "^1:.*refusing to remove $LEASED_PATH: could not save its commits on task/$FIXTURE_TASK_ID" \
+    "$verdict" 'refuses and says why'
+  assert_file "$LEASED_PATH/stuck" 'the commit stays in the worktree'
+  assert_equal '2' "$(registered_worktree_count)" 'registration kept'
+}
+
+test_release_prunes_a_missing_dir() {
+  reset_git_fixture
+  lease_fixture_worktree
+  rm -rf "$LEASED_PATH"
+  assert_equal '0:' "$(release_verdict)" 'a vanished dir is released'
+  assert_equal '1' "$(registered_worktree_count)" 'stale registration pruned'
+}
+
+test_release_refuses_what_is_not_a_worktree() {
   reset_git_fixture
   lease_fixture_worktree
   local plain_dir="$TEST_ROOT/git/plain"
   mkdir -p "$plain_dir" "$LEASED_PATH/sub"
-  assert_equal '1:unknown' "$(unsafe_verdict "$plain_dir" "$LEASED_START")" 'non-repo dir is unknown'
-  assert_equal '1:unknown' "$(unsafe_verdict "$LEASED_PATH/sub" "$LEASED_START")" 'subdir of a worktree is unknown'
-  assert_equal '1:unknown' "$(unsafe_verdict "$LEASED_PATH")" 'missing start commit argument is unknown'
+  assert_equal '1' "$(status_of worktree_release "$FIXTURE_MAIN" "$plain_dir" "$FIXTURE_TASK_ID")" 'a plain dir is refused'
+  assert_file "$plain_dir" 'the plain dir stays'
+  assert_equal '1' "$(status_of worktree_release "$FIXTURE_MAIN" "$LEASED_PATH/sub" "$FIXTURE_TASK_ID")" \
+    'a subdir of a worktree is refused'
+  assert_matches '^[1-9][0-9]*$' "$(status_of worktree_release "$FIXTURE_MAIN" "$FIXTURE_MAIN" "$FIXTURE_TASK_ID")" \
+    'the main checkout is refused'
+  assert_file "$FIXTURE_MAIN/README" 'the main checkout stays'
+  assert_equal '1' "$(status_of worktree_release "$FIXTURE_MAIN" "$LEASED_PATH")" 'a missing id is refused'
 }
 
-test_done_handles_missing_worktree_dir() {
+test_main_dir_of_a_worktree() {
   reset_git_fixture
   lease_fixture_worktree
-  rm -rf "$LEASED_PATH"
-  assert_equal '1:missing' "$(unsafe_verdict "$LEASED_PATH" "$LEASED_START")" 'removed dir is missing'
-  assert_equal '0' "$(status_of worktree_remove "$FIXTURE_MAIN" "$LEASED_PATH")" 'remove succeeds via prune'
-  assert_equal '1' "$(registered_worktree_count)" 'stale registration pruned'
+  assert_equal "$(git -C "$FIXTURE_MAIN" rev-parse --show-toplevel)" "$(worktree_main_dir "$LEASED_PATH")" \
+    'the main checkout of a leased worktree'
 }
 
-test_remove_clean_worktree() {
+test_orphans_are_leased_dirs_without_an_active_task() {
+  reset_state
   reset_git_fixture
   lease_fixture_worktree
-  assert_equal '0' "$(status_of worktree_remove "$FIXTURE_MAIN" "$LEASED_PATH")" 'clean worktree removed'
-  assert_no_file "$LEASED_PATH" 'dir gone'
-  assert_equal '1' "$(registered_worktree_count)" 'registration gone'
-}
-
-test_remove_never_forces() {
-  reset_git_fixture
-  lease_fixture_worktree
-  printf 'precious\n' >"$LEASED_PATH/notes.txt"
-  assert_matches '^[1-9][0-9]*$' "$(status_of worktree_remove "$FIXTURE_MAIN" "$LEASED_PATH")" \
-    'dirty worktree not removed (git status propagated)'
-  assert_equal 'precious' "$(cat "$LEASED_PATH/notes.txt")" 'untracked work kept'
-  assert_equal '2' "$(registered_worktree_count)" 'registration kept'
-}
-
-test_remove_refuses_untracked_hidden_by_config() {
-  reset_git_fixture
-  lease_fixture_worktree
-  git -C "$FIXTURE_MAIN" config status.showUntrackedFiles no
-  printf 'precious\n' >"$LEASED_PATH/notes.txt"
-  local message status=0
-  message="$(worktree_remove "$FIXTURE_MAIN" "$LEASED_PATH" 2>&1)" || status=$?
-  assert_equal '1' "$status" 'remove refuses hidden untracked work'
-  assert_matches 'dirty' "$message" 'message names the reason'
-  assert_equal 'precious' "$(cat "$LEASED_PATH/notes.txt")" 'hidden untracked work kept'
-  assert_equal '2' "$(registered_worktree_count)" 'registration kept'
+  manifest_create t-bbbbbb "$FIXTURE_MAIN"
+  local owned
+  owned="$(worktree_lease "$FIXTURE_MAIN" t-bbbbbb)"
+  mkdir -p "$CLAUDE_WORKTREES_ROOT/stray" "$CLAUDE_WORKTREES_ROOT/x-t-cccccc-extra"
+  assert_equal "$FIXTURE_TASK_ID	$LEASED_PATH" "$(worktree_orphans)" 'only the dir whose task is gone'
+  assert_equal '' "$(worktree_orphans t-cccccc)" 'filtered by id'
+  manifest_create "$FIXTURE_TASK_ID" "$FIXTURE_MAIN"
+  assert_equal '' "$(worktree_orphans)" 'an active task owns its dir'
+  assert_file "${owned%%$'\t'*}" 'owned worktree untouched'
 }
 
 # --- task CLI -----------------------------------------------------------------
@@ -1861,22 +1772,24 @@ switch-client | -t | $LIFECYCLE_ID" "$(tail -n 2 "$TMUX_LOG")" 'selects the new 
 }
 
 
-test_done_removes_safe_keeps_unsafe() {
+test_done_keeps_what_it_cannot_release() {
   lifecycle_task_fixture
-  local safe unsafe result
+  local released kept result
   add_second_clone "$LIFECYCLE_ID"
-  safe="$(lease_via_cli "$LIFECYCLE_ID" api-server)"
-  unsafe="$(lease_via_cli "$LIFECYCLE_ID" frontend)"
-  printf 'precious\n' >"$unsafe/notes.txt"
+  released="$(lease_via_cli "$LIFECYCLE_ID" api-server)"
+  kept="$(lease_via_cli "$LIFECYCLE_ID" frontend)"
+  printf 'scratch\n' >"$released/notes.txt"
+  block_release "$kept" "$LIFECYCLE_ID"
   result="$(STUB_SESSIONS="$LIFECYCLE_ID" run_task done "$LIFECYCLE_ID")"
   assert_equal '1' "$(head -n 1 <<<"$result")" 'exits 1 when anything was kept'
-  assert_equal "kept frontend $unsafe: dirty" "$(tail -n +2 <<<"$result")" 'reports the kept worktree'
-  assert_no_file "$safe" 'safe worktree removed'
+  assert_matches "^kept frontend $kept: .*could not save its commits on task/$LIFECYCLE_ID$" \
+    "$(tail -n +2 <<<"$result")" 'reports the kept worktree on one line'
+  assert_no_file "$released" 'the dirty worktree is released'
   assert_equal 'null|false' \
     "$(manifest_get "$LIFECYCLE_ID" '"\(.repos["api-server"].worktree)|\(.repos["api-server"] | has("start_commit"))"')" \
-    'safe worktree recorded as null, start commit dropped'
-  assert_equal "$unsafe" "$(manifest_get "$LIFECYCLE_ID" .repos.frontend.worktree)" 'manifest lists the kept one'
-  assert_equal 'precious' "$(cat "$unsafe/notes.txt")" 'unsafe work untouched'
+    'released worktree recorded as null, start commit dropped'
+  assert_equal "$kept" "$(manifest_get "$LIFECYCLE_ID" .repos.frontend.worktree)" 'manifest lists the kept one'
+  assert_file "$kept/stuck" 'its commit stays in the worktree'
   assert_file "$CLAUDE_TASKS_DIR/$LIFECYCLE_ID.json" 'manifest stays active'
   assert_equal '0' "$(grep -c '^kill-' "$TMUX_LOG" || true)" 'nothing killed'
 }
@@ -1899,27 +1812,15 @@ done $LIFECYCLE_ID" "$result" 'exits 0 and says done'
   assert_file "$SECOND_REPO/README" 'main checkouts untouched'
 }
 
-test_done_refreshes_before_checking() {
-  lifecycle_task_fixture
-  LEASED_PATH="$(lease_via_cli "$LIFECYCLE_ID" api-server)"
-  push_fixture_branch
-  git -C "$FIXTURE_ORIGIN" branch -q -D "$FIXTURE_BRANCH"
-  assert_matches "origin/$FIXTURE_BRANCH" "$(git -C "$LEASED_PATH" branch -r --contains HEAD)" \
-    'stale remote-tracking ref still contains HEAD'
-  assert_equal "1
-kept api-server $LEASED_PATH: unpushed" "$(run_task done "$LIFECYCLE_ID")" \
-    'fetch --prune exposes the deleted branch'
-  assert_file "$LEASED_PATH/feature" 'unpushed work kept'
-}
 
-test_done_keeps_worktree_when_fetch_fails() {
+test_done_needs_no_remote() {
   lifecycle_task_fixture
   local worktree
   worktree="$(lease_via_cli "$LIFECYCLE_ID" api-server)"
   git -C "$FIXTURE_MAIN" remote set-url origin "$TEST_ROOT/no-such-origin.git"
-  assert_equal "1
-kept api-server $worktree: fetch failed" "$(run_task done "$LIFECYCLE_ID")" 'fetch failure keeps the worktree'
-  assert_file "$worktree" 'worktree kept'
+  assert_equal "0
+done $LIFECYCLE_ID" "$(run_task done "$LIFECYCLE_ID")" 'an unreachable origin does not block done'
+  assert_no_file "$worktree" 'worktree released'
 }
 
 test_done_prunes_missing_worktree_dir() {
@@ -1992,32 +1893,60 @@ test_done_proceeds_past_stale_non_claude_pane() {
   assert_equal '0' "$(grep -c '^kill-' "$TMUX_LOG" || true)" 'the stale pane is not killed'
 }
 
-test_done_glab_cannot_eat_the_remaining_repos() {
+test_done_releases_every_repo() {
   lifecycle_task_fixture
-  local frontend_worktree glab_eater="$TEST_ROOT/stubs/glab-stdin-eater"
-  printf '#!/usr/bin/env bash\ncat >/dev/null\nprintf "[]\\n"\n' >"$glab_eater"
-  chmod +x "$glab_eater"
+  local frontend_worktree head
   add_second_clone "$LIFECYCLE_ID"
   LEASED_PATH="$(lease_via_cli "$LIFECYCLE_ID" api-server)"
   frontend_worktree="$(lease_via_cli "$LIFECYCLE_ID" frontend)"
-  push_fixture_branch
-  git -C "$FIXTURE_ORIGIN" branch -q -D "$FIXTURE_BRANCH"
-  assert_equal "1
-kept api-server $LEASED_PATH: unpushed" "$(TASK_GLAB="$glab_eater" run_task done "$LIFECYCLE_ID")" \
-    'glab ran for the first repo'
-  assert_no_file "$frontend_worktree" 'the next repo was still released'
+  git -C "$LEASED_PATH" switch -q -c "$FIXTURE_BRANCH"
+  commit_file "$LEASED_PATH" feature
+  head="$(git -C "$LEASED_PATH" rev-parse HEAD)"
+  printf 'scratch\n' >"$frontend_worktree/notes.txt"
+  assert_equal "0
+done $LIFECYCLE_ID" "$(run_task done "$LIFECYCLE_ID")" 'unpushed and dirty worktrees do not block done'
+  assert_no_file "$LEASED_PATH" 'the unpushed worktree is released'
+  assert_no_file "$frontend_worktree" 'the dirty worktree is released'
+  assert_equal "$head" "$(git -C "$FIXTURE_MAIN" rev-parse "$FIXTURE_BRANCH")" 'unpushed commits stay on their branch'
 }
 
-test_done_keeps_dirty_worktree_without_start_commit() {
+test_done_reports_saved_detached_commits() {
   lifecycle_task_fixture
-  local worktree
+  local worktree head
   worktree="$(lease_via_cli "$LIFECYCLE_ID" api-server)"
-  manifest_update "$LIFECYCLE_ID" 'del(.repos["api-server"].start_commit)'
-  printf 'precious\n' >"$worktree/notes.txt"
-  assert_equal "1
-kept api-server $worktree: dirty" "$(run_task done "$LIFECYCLE_ID")" 'an empty field does not shift the columns'
-  assert_equal "$worktree" "$(manifest_get "$LIFECYCLE_ID" '.repos["api-server"].worktree')" 'worktree still recorded'
-  assert_equal '2' "$(registered_worktree_count)" 'registration kept'
+  commit_file "$worktree" detached-work
+  head="$(git -C "$worktree" rev-parse HEAD)"
+  assert_equal "0
+api-server: saved task/$LIFECYCLE_ID
+done $LIFECYCLE_ID" "$(run_task done "$LIFECYCLE_ID")" 'names the branch that keeps the commits'
+  assert_equal "$head" "$(git -C "$FIXTURE_MAIN" rev-parse "task/$LIFECYCLE_ID")" 'the branch holds them'
+}
+
+# Polls until <path> is gone; fails after DETACHED_WAIT_STEPS tenths of a second.
+wait_until_gone() {
+  local step
+  for ((step = 0; step < DETACHED_WAIT_STEPS; step++)); do
+    [ -e "$1" ] || return 0
+    sleep 0.1
+  done
+  return 1
+}
+
+test_end_releases_adhoc_worktrees_in_background() {
+  reset_cli_state
+  local id worktree
+  id="$(make_adhoc "$TEST_SESSION_ID" work)"
+  worktree="$(lease_via_cli "$id" api-server)"
+  printf 'scratch\n' >"$worktree/notes.txt"
+  "$TASK_BIN" _end "$TEST_SESSION_ID"
+  assert_file "$CLAUDE_TASKS_DIR/archive/$id.json" 'manifest archived at once'
+  assert_equal '0' "$(status_of wait_until_gone "$worktree")" 'the worktree is released in the background'
+  id="$(make_adhoc "$OTHER_SESSION_ID" work)"
+  worktree="$(lease_via_cli "$id" api-server)"
+  "$TASK_BIN" rename "$id" 'Keep me'
+  "$TASK_BIN" _end "$OTHER_SESSION_ID"
+  sleep 0.5
+  assert_file "$worktree" 'a kept task keeps its worktree'
 }
 
 # sweep_task <id> <tags-json> [<session-id> <pane> <state>]
@@ -2041,23 +1970,41 @@ test_sweep_only_scratch_and_inactive() {
   sweep_task t-abcdef '["scratch"]' sess-p '%4' working
   write_state_file sess-loose '%9' idle
   worktree="$(lease_via_cli t-ffffff api-server)"
-  printf 'precious\n' >"$worktree/notes.txt"
+  block_release "$worktree" t-ffffff
   result="$(STUB_LIVE_PANES='%1 %2 %3 %4 %5 %6 %9' run_task sweep)"
-  assert_equal "0
+  assert_matches "^0
 swept t-aaaaaa
 swept t-bbbbbb
 swept t-dddddd
-skipped t-ffffff: kept api-server $worktree: dirty
-swept 3, skipped 1" "$result" 'one line per candidate and a count; exit 0 despite a skip'
+skipped t-ffffff: kept api-server $worktree: .*task/t-ffffff
+swept 3, skipped 1$" "$result" 'one line per candidate and a count; exit 0 despite a skip'
   for id in t-aaaaaa t-bbbbbb t-dddddd; do
     assert_file "$CLAUDE_TASKS_DIR/archive/$id.json" "$id archived"
   done
   for id in t-abcdef t-cccccc t-eeeeee t-ffffff; do
     assert_file "$CLAUDE_TASKS_DIR/$id.json" "$id still active"
   done
-  assert_equal 'precious' "$(cat "$worktree/notes.txt")" 'skipped work untouched'
+  assert_file "$worktree/stuck" 'skipped work untouched'
   assert_equal 'swept 0, skipped 1' "$(STUB_LIVE_PANES='%3 %4 %5 %6' run_task sweep | tail -n 1)" \
     'a second sweep still reports the kept task'
+}
+
+test_sweep_releases_orphaned_worktrees() {
+  reset_cli_state
+  local orphan unusable="$CLAUDE_WORKTREES_ROOT/api-server-t-bbbbbb" result
+  manifest_create t-aaaaaa "$FIXTURE_TOPLEVEL"
+  orphan="$(lease_via_cli t-aaaaaa api-server)"
+  printf 'scratch\n' >"$orphan/notes.txt"
+  manifest_archive t-aaaaaa
+  mkdir -p "$unusable" "$CLAUDE_WORKTREES_ROOT/stray"
+  result="$(run_task sweep)"
+  assert_matches "^0
+removed orphaned worktree $orphan
+skipped orphaned worktree $unusable: cannot find the main checkout of $unusable: it is not a git worktree
+swept 0, skipped 0$" "$result" 'one line per orphan; exit 0 despite a skip'
+  assert_no_file "$orphan" 'the orphan is released'
+  assert_file "$unusable" 'a dir that is no worktree stays'
+  assert_file "$CLAUDE_WORKTREES_ROOT/stray" 'a dir without a task id is ignored'
 }
 
 test_sweep_processes_its_host_session_last() {
@@ -2109,21 +2056,15 @@ TEST_FUNCTIONS=(
   test_lease_failure_leaves_nothing_behind
   test_lease_rollback_spares_content_it_did_not_create
   test_lease_rejects_invalid_id
-  test_safe_when_untouched
-  test_safe_when_pushed
-  test_safe_when_upstream_gone_and_mr_merged
-  test_unsafe_when_upstream_gone_and_no_mr
-  test_unsafe_when_commits_follow_the_merged_mr
-  test_unsafe_when_dirty
-  test_unsafe_when_untracked_file
-  test_unsafe_when_untracked_hidden_by_config
-  test_unsafe_when_submodule_change_hidden_by_config
-  test_unsafe_when_local_commit_unpushed
-  test_safe_rule_errors_are_unsafe
-  test_done_handles_missing_worktree_dir
-  test_remove_clean_worktree
-  test_remove_never_forces
-  test_remove_refuses_untracked_hidden_by_config
+  test_release_removes_an_untouched_worktree
+  test_release_discards_uncommitted_work
+  test_release_keeps_commits_on_their_branch
+  test_release_saves_detached_commits
+  test_release_keeps_worktree_it_cannot_save
+  test_release_prunes_a_missing_dir
+  test_release_refuses_what_is_not_a_worktree
+  test_main_dir_of_a_worktree
+  test_orphans_are_leased_dirs_without_an_active_task
   test_new_creates_manifest_and_tmux_session
   test_new_applies_prio_and_tags
   test_new_accepts_a_plain_dir
@@ -2196,18 +2137,19 @@ TEST_FUNCTIONS=(
   test_resume_adhoc_gets_own_session
   test_resume_live_session_just_switches
   test_resume_restarts_claude_in_surviving_session
-  test_done_removes_safe_keeps_unsafe
+  test_done_keeps_what_it_cannot_release
   test_done_archives_when_all_removed
-  test_done_refreshes_before_checking
-  test_done_keeps_worktree_when_fetch_fails
+  test_done_needs_no_remote
   test_done_prunes_missing_worktree_dir
   test_done_adhoc_kills_window
   test_kill_window_accepts_claude_running_as_node
   test_done_refuses_claude_pane_in_another_session
   test_done_proceeds_past_stale_non_claude_pane
-  test_done_glab_cannot_eat_the_remaining_repos
-  test_done_keeps_dirty_worktree_without_start_commit
+  test_done_releases_every_repo
+  test_done_reports_saved_detached_commits
+  test_end_releases_adhoc_worktrees_in_background
   test_sweep_only_scratch_and_inactive
+  test_sweep_releases_orphaned_worktrees
   test_sweep_processes_its_host_session_last
 )
 

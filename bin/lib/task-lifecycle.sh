@@ -4,16 +4,14 @@
 # require_arg_count, manifest_query, claude_launch, CLAUDE_WINDOW_NAME and
 # TASK_TMUX_OPTION.
 #
-# `done` removes worktrees, so it only ever calls worktree_remove (which never
-# forces) after worktree_refresh_remote and worktree_unsafe_reason agreed the
-# worktree is safe. Anything else keeps the worktree and reports why.
+# `done` and `sweep` remove worktrees only through worktree_release, which
+# discards uncommitted work but never loses a commit.
 
 # shellcheck source=task-ls.sh
 source "${BASH_SOURCE[0]%/*}/task-ls.sh"
 # shellcheck source=task-worktree.sh
 source "${BASH_SOURCE[0]%/*}/task-worktree.sh"
 
-FETCH_FAILED_REASON='fetch failed'
 SWEEP_TAG='scratch'
 # The task ls states a scratch task may be swept in (besides dormant).
 SWEEP_STATES='["idle", "your-turn"]'
@@ -231,36 +229,28 @@ cmd_resume() {
 
 DONE_REPO_FILTER="$JQ_REPO_KEYS"'
   . as $task | repo_keys[] as $key | $task.repos[$key] | select(.worktree != null)
-  | [$key, (.start_commit // ""), .main, .worktree] | join($sep)'
+  | [$key, .main, .worktree] | join($sep)'
+
+# Joins a command's output lines into one.
+one_line() {
+  tr '\n' ' ' <<<"$1" | sed 's/ *$//'
+}
 
 # Records that the repo's worktree is gone.
 forget_worktree() {
   manifest_update "$1" '.repos[$key].worktree = null | del(.repos[$key].start_commit)' --arg key "$2"
 }
 
-# safe_to_remove <worktree> <start-commit>: silent when safe; else prints the
-# reason and returns 1. A missing dir needs no check (removal only prunes).
-safe_to_remove() {
-  local worktree="$1" start="$2" reason
-  [ -e "$worktree" ] || return 0
-  if ! worktree_refresh_remote "$worktree" >/dev/null 2>&1; then
-    printf '%s\n' "$FETCH_FAILED_REASON"
-    return 1
-  fi
-  reason="$(worktree_unsafe_reason "$worktree" "$start" 2>/dev/null)" && return 0
-  printf '%s\n' "${reason:-$UNSAFE_UNKNOWN}"
-  return 1
-}
-
-# release_worktree <id> <key> <main> <worktree> <start>: removes the worktree
-# when safe and records it; else prints "kept ..." and returns 1.
+# release_worktree <id> <key> <main> <worktree>: releases the worktree and
+# records it, printing "<key>: saved <branch>" for saved detached commits;
+# else prints "kept ..." and returns 1.
 release_worktree() {
-  local id="$1" key="$2" main="$3" worktree="$4" start="$5" reason
-  if ! reason="$(safe_to_remove "$worktree" "$start")" ||
-    ! reason="$(worktree_remove "$main" "$worktree" 2>&1)"; then
-    printf 'kept %s %s: %s\n' "$key" "$worktree" "$(tr '\n' ' ' <<<"$reason" | sed 's/ *$//')"
+  local id="$1" key="$2" main="$3" worktree="$4" output
+  if ! output="$(worktree_release "$main" "$worktree" "$id" 2>&1)"; then
+    printf 'kept %s %s: %s\n' "$key" "$worktree" "$(one_line "$output")"
     return 1
   fi
+  [ -z "$output" ] || printf '%s: %s\n' "$key" "$(one_line "$output")"
   forget_worktree "$id" "$key" || {
     printf 'kept %s %s: removed, but could not record it\n' "$key" "$worktree"
     return 1
@@ -269,13 +259,13 @@ release_worktree() {
 
 # Releases every worktree of the task; returns 1 when any was kept.
 release_worktrees() {
-  local id="$1" key main worktree start kept=0 lines
+  local id="$1" key main worktree kept=0 lines
   lines="$(manifest_query "$id" "$DONE_REPO_FILTER" --arg sep "$FIELD_SEPARATOR")" || return 1
   # The list is read on fd 3 and each release gets no stdin, so a child
   # (git, glab) cannot swallow the remaining repos.
-  while IFS="$FIELD_SEPARATOR" read -r -u 3 key start main worktree; do
+  while IFS="$FIELD_SEPARATOR" read -r -u 3 key main worktree; do
     [ -n "$key" ] || continue
-    release_worktree "$id" "$key" "$main" "$worktree" "$start" </dev/null || kept=1
+    release_worktree "$id" "$key" "$main" "$worktree" </dev/null || kept=1
   done 3<<<"$lines"
   return "$kept"
 }
@@ -332,11 +322,38 @@ sweep_order() {
   [ "${#hosted[@]}" -eq 0 ] || printf '%s\n' "${hosted[@]}"
 }
 
+# release_orphan <id> <path>: releases a worktree dir no open task points at.
+release_orphan() {
+  local id="$1" path="$2" main output=''
+  if main="$(worktree_main_dir "$path" 2>&1)" && output="$(worktree_release "$main" "$path" "$id" 2>&1)"; then
+    printf 'removed orphaned worktree %s%s\n' "$path" "${output:+ ($(one_line "$output"))}"
+  else
+    printf 'skipped orphaned worktree %s: %s\n' "$path" "$(one_line "${output:-$main}")"
+    return 1
+  fi
+}
+
+# release_orphans [<id>]: releases every orphaned worktree dir (of <id> only,
+# when given); returns 1 when any was skipped.
+release_orphans() {
+  local id path skipped=0 orphans
+  orphans="$(worktree_orphans "$@")"
+  while IFS=$'\t' read -r -u 3 id path; do
+    [ -n "$id" ] || continue
+    release_orphan "$id" "$path" </dev/null || skipped=1
+  done 3<<<"$orphans"
+  return "$skipped"
+}
+
+# Orphans are released after `task ls` (in sweep_candidates) archived any
+# dead ad hoc task, and before the tasks: sweeping the one that hosts this run
+# kills it.
 cmd_sweep() {
   require_arg_count 0 0 "$#"
   local candidates id output swept=0 skipped=0
   candidates="$(sweep_candidates)" || exit 1
   candidates="$(sweep_order "$candidates")"
+  release_orphans || true
   for id in $candidates; do
     if output="$(cmd_done "$id" 2>&1)"; then
       printf 'swept %s\n' "$id"
