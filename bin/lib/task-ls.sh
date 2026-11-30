@@ -39,7 +39,7 @@ def pane_live($live): (.pane // "") as $pane | $pane != "" and any($live[]; . ==
        state: (if $is_live then ($state.state // "idle") else "dormant" end),
        pane: (if $is_live then $state.pane else "" end), repos: repo_keys,
        snippet: (($state // {}) | snippet), updated_at: ($state.updated_at // .created_at // 0),
-       dormant: (.parked == true or ($is_live | not)), ephemeral: (.ephemeral == true)
+       dormant: ($is_live | not), ephemeral: (.ephemeral == true)
      } | tojson) end),
   ($states[] | select($prune and .session_id != null and (pane_live($live) | not)
      and (.session_id as $sid | [$all[] | .session_id] | index($sid) | not))

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# task-lifecycle.sh: `task park`, `resume`, `done` and `sweep`. Sourced by
+# task-lifecycle.sh: `task resume`, `done` and `sweep`. Sourced by
 # bin/task; sets no shell options. Needs bin/task's switch_to, die, usage,
 # require_arg_count, manifest_query, claude_launch, CLAUDE_WINDOW_NAME and
 # TASK_TMUX_OPTION.
@@ -113,19 +113,6 @@ kill_resolved() {
   esac
 }
 
-# The kill target is resolved first and the manifest written before the
-# kill: run from inside the task's own session, the kill ends this very
-# process. Parking means "keep this", so an ad hoc task stops being ephemeral
-# and survives its SessionEnd.
-cmd_park() {
-  require_arg_count 1 1 "$#"
-  local id="$1" target
-  manifest_valid_id "$id" || exit 1
-  target="$(kill_target "$id")" || exit 1
-  manifest_update "$id" '.parked = true | .ephemeral = false' || exit 1
-  kill_resolved "$target" || die "could not kill the tmux session or window of $id"
-}
-
 # --- resume ----------------------------------------------------------------------
 
 RESUME_REPO_FILTER="$JQ_REPO_KEYS"'
@@ -209,7 +196,7 @@ resume_in_session() {
   "$TASK_TMUX" select-window -t "$window_id"
 }
 
-# A session whose claude still runs (parked but live) is only switched to.
+# A session whose claude still runs is only switched to.
 resume_existing_session() {
   local id="$1" session="$2" pane
   pane="$(task_live_pane "$id")" || exit 1
@@ -218,7 +205,6 @@ resume_existing_session() {
   else
     resume_in_session "$id" "$session" || exit 1
   fi
-  manifest_update "$id" '.parked = false' || exit 1
   switch_to "$session"
 }
 
@@ -236,7 +222,7 @@ cmd_resume() {
   "$TASK_TMUX" new-session -ds "$session" -c "$launch_dir" -n "$CLAUDE_WINDOW_NAME" "$command" ||
     die "could not start tmux session $session"
   "$TASK_TMUX" set-option -t "$session" "$TASK_TMUX_OPTION" "$id"
-  manifest_update "$id" '.parked = false | .tmux_session = $session | .owns_tmux_session = true' \
+  manifest_update "$id" '.tmux_session = $session | .owns_tmux_session = true' \
     --arg session "$session" || exit 1
   switch_to "$session"
 }
@@ -314,7 +300,7 @@ cmd_done() {
 # --- sweep -----------------------------------------------------------------------
 
 # The ids of scratch tasks with no live claude pane, or one that is idle or
-# your-turn. A parked task whose claude still works is never swept.
+# your-turn. A task whose claude still works is never swept.
 sweep_candidates() {
   local rows
   rows="$(ls_json)" || return 1

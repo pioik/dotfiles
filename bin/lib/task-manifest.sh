@@ -204,7 +204,7 @@ manifest_create_with_fields() {
     'if ($fields | type) != "object" then error("manifest fields must be an object") else . end
     | {id: $id, prio: $prio, tags: [], tmux_session: $id, repos: $repos,
       primary: $primary, previous_session_ids: [], owns_tmux_session: true,
-      ephemeral: false, created_at: $now, parked: false} + $fields')" || return 1
+      ephemeral: false, created_at: $now} + $fields')" || return 1
   mkdir -p "$(manifest_dir)" || return 1
   printf '%s\n' "$document" | atomic_write "$(manifest_path "$id")"
 }

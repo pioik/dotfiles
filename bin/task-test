@@ -101,7 +101,6 @@ test_create_writes_defaults() {
   assert_equal '[]' "$(manifest_get t-aaaaaa '.tags | tojson')" 'tags default'
   assert_equal 'true' "$(manifest_get t-aaaaaa .owns_tmux_session)" 'owns_tmux_session default'
   assert_equal 'false' "$(manifest_get t-aaaaaa .ephemeral)" 'ephemeral default'
-  assert_equal 'false' "$(manifest_get t-aaaaaa .parked)" 'parked default'
   assert_equal '[]' "$(manifest_get t-aaaaaa '.previous_session_ids | tojson')" 'previous_session_ids default'
   assert_equal 'api-server' "$(manifest_get t-aaaaaa .primary)" 'primary is first repo'
   assert_equal '/x/api-server' "$(manifest_get t-aaaaaa '.repos["api-server"].main')" 'main without trailing slash'
@@ -148,10 +147,10 @@ test_set_and_get_roundtrip() {
   assert_equal 'high' "$(manifest_get t-aaaaaa .prio)" 'string set'
   manifest_set t-aaaaaa '.repos["api-server"].worktree' '"/w/api"'
   assert_equal '/w/api' "$(manifest_get t-aaaaaa '.repos["api-server"].worktree')" 'nested path set'
-  manifest_set t-aaaaaa .parked true
-  assert_equal 'true' "$(manifest_get t-aaaaaa .parked)" 'boolean set'
-  manifest_set t-aaaaaa .parked null
-  assert_equal 'null' "$(manifest_get t-aaaaaa .parked)" 'null set'
+  manifest_set t-aaaaaa .ephemeral true
+  assert_equal 'true' "$(manifest_get t-aaaaaa .ephemeral)" 'boolean set'
+  manifest_set t-aaaaaa .ephemeral null
+  assert_equal 'null' "$(manifest_get t-aaaaaa .ephemeral)" 'null set'
   local status=0
   manifest_set t-aaaaaa 'prio' '"x"' 2>/dev/null || status=$?
   assert_equal '1' "$status" 'path without leading dot rejected'
@@ -1064,20 +1063,19 @@ test_ls_merges_live_state() {
   assert_equal 'yes' "$(grep -q '^list-panes | -a' "$TMUX_LOG" && echo yes || echo no)" 'asked tmux for live panes'
 }
 
-test_ls_marks_parked_and_paneless_dormant() {
+test_ls_marks_paneless_dormant() {
   reset_cli_state
   manifest_create t-aaaaaa "$FIXTURE_TOPLEVEL"
   manifest_create t-bbbbbb "$FIXTURE_TOPLEVEL"
   manifest_create t-cccccc "$FIXTURE_TOPLEVEL"
   manifest_link_session t-aaaaaa "$TEST_SESSION_ID" /x
-  manifest_set t-aaaaaa .parked true
   write_state_file "$TEST_SESSION_ID" '%1' your-turn
   manifest_link_session t-bbbbbb "$OTHER_SESSION_ID" /x
   write_state_file "$OTHER_SESSION_ID" '%9' working
   local rows
   rows="$(STUB_LIVE_PANES='%1' "$TASK_BIN" ls --json)"
-  assert_equal 'true|your-turn' "$("$JQ" -r 'select(.id == "t-aaaaaa") | "\(.dormant)|\(.state)"' <<<"$rows")" \
-    'parked task is dormant'
+  assert_equal 'false|your-turn' "$("$JQ" -r 'select(.id == "t-aaaaaa") | "\(.dormant)|\(.state)"' <<<"$rows")" \
+    'task with a live pane is not dormant'
   assert_equal 'true|dormant' "$("$JQ" -r 'select(.id == "t-bbbbbb") | "\(.dormant)|\(.state)"' <<<"$rows")" \
     'task whose pane is gone is dormant'
   assert_equal 'true|dormant' "$("$JQ" -r 'select(.id == "t-cccccc") | "\(.dormant)|\(.state)"' <<<"$rows")" \
@@ -1725,7 +1723,7 @@ test_open_tmux_failure_exits_non_zero() {
   assert_equal '1' "$(status_of "$TASK_BIN" open --shell "$OPEN_ID")" 'tmux failure exits 1'
 }
 
-# --- park, resume, done, sweep -------------------------------------------------
+# --- resume, done, sweep -------------------------------------------------------
 
 LIFECYCLE_ID='t-aaaaaa'
 CLAUDE_ENV="env CLAUDE_TASK_ID=$LIFECYCLE_ID CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1 claude"
@@ -1766,37 +1764,7 @@ run_task() {
   printf '%s\n%s\n' "$status" "$output"
 }
 
-test_park_kills_owned_session_only() {
-  lifecycle_task_fixture
-  write_state_file "$TEST_SESSION_ID" '%3' working
-  STUB_SESSIONS="$LIFECYCLE_ID" STUB_LIVE_PANES='%3' "$TASK_BIN" park "$LIFECYCLE_ID"
-  assert_equal "kill-session | -t | =$LIFECYCLE_ID" "$(grep '^kill-session ' "$TMUX_LOG")" \
-    'kills exactly the owned tmux session'
-  assert_equal '0' "$(grep -c '^kill-window ' "$TMUX_LOG" || true)" 'no window killed'
-  assert_equal 'true' "$(manifest_get "$LIFECYCLE_ID" .parked)" 'parked set'
-  : >"$TMUX_LOG"
-  manifest_set "$LIFECYCLE_ID" .parked false
-  assert_equal '0' "$(status_of "$TASK_BIN" park "$LIFECYCLE_ID")" 'parking without a tmux session succeeds'
-  assert_equal '0' "$(grep -c '^kill-session ' "$TMUX_LOG" || true)" 'nothing to kill when the session is gone'
-  assert_equal 'true' "$(manifest_get "$LIFECYCLE_ID" .parked)" 'parked set without a session'
-  assert_equal '1' "$(status_of "$TASK_BIN" park t-ffffff)" 'unknown task fails'
-  assert_equal '2' "$(status_of "$TASK_BIN" park)" 'missing id is a usage error'
-}
 
-test_park_adhoc_kills_window() {
-  reset_cli_state
-  local id
-  id="$(make_adhoc "$TEST_SESSION_ID" work)"
-  "$TASK_BIN" rename "$id" 'Keep me'
-  write_state_file "$TEST_SESSION_ID" '%7' working
-  STUB_SESSIONS='work' STUB_LIVE_PANES='%7' STUB_PANE_SESSION='work' "$TASK_BIN" park "$id"
-  assert_equal 'kill-window | -t | %7' "$(grep '^kill-window ' "$TMUX_LOG")" 'kills only the claude pane window'
-  assert_equal '0' "$(grep -c '^kill-session ' "$TMUX_LOG" || true)" "the user's own session survives"
-  assert_equal 'true' "$(manifest_get "$id" .parked)" 'parked set'
-  : >"$TMUX_LOG"
-  STUB_SESSIONS='work' STUB_LIVE_PANES='%8' "$TASK_BIN" park "$id"
-  assert_equal '0' "$(grep -c '^kill-' "$TMUX_LOG" || true)" 'a dead pane kills nothing'
-}
 
 test_resume_rebuilds_add_dirs() {
   lifecycle_task_fixture
@@ -1808,7 +1776,6 @@ test_resume_rebuilds_add_dirs() {
   manifest_set "$LIFECYCLE_ID" '.repos.frontend.worktree' "\"$other_worktree\""
   manifest_add_repo "$LIFECYCLE_ID" "$spaced_main"
   manifest_set "$LIFECYCLE_ID" '.repos["my repo"].worktree' "\"$TEST_ROOT/gone\""
-  manifest_set "$LIFECYCLE_ID" .parked true
   "$TASK_BIN" resume "$LIFECYCLE_ID"
   assert_matches "^new-session \| -ds \| $LIFECYCLE_ID \| -c \| $FIXTURE_TOPLEVEL \| -n \| claude \| " \
     "$(new_session_line)" 'new-session -ds <tmux_session> in launch_dir'
@@ -1820,7 +1787,6 @@ test_resume_rebuilds_add_dirs() {
   assert_matches "^set-option \| -t \| $LIFECYCLE_ID \| @claude_task \| $LIFECYCLE_ID$" \
     "$(grep '^set-option ' "$TMUX_LOG")" 'session tagged with @claude_task'
   assert_equal "switch-client | -t | $LIFECYCLE_ID" "$(tail -n 1 "$TMUX_LOG")" 'switches inside tmux'
-  assert_equal 'false' "$(manifest_get "$LIFECYCLE_ID" .parked)" 'parked cleared'
 }
 
 # A claude stub that logs its argv and, like a never-prompted session,
@@ -1871,9 +1837,8 @@ test_resume_adhoc_gets_own_session() {
   assert_equal '0' "$(grep -c 'work' "$TMUX_LOG" || true)" "the user's session is left alone"
 }
 
-test_resume_parked_live_session_just_switches() {
+test_resume_live_session_just_switches() {
   lifecycle_task_fixture
-  manifest_set "$LIFECYCLE_ID" .parked true
   write_state_file "$TEST_SESSION_ID" '%3' working
   local status=0
   STUB_SESSIONS="$LIFECYCLE_ID" STUB_LIVE_PANES='%3' "$TASK_BIN" resume "$LIFECYCLE_ID" 2>/dev/null || status=$?
@@ -1881,7 +1846,6 @@ test_resume_parked_live_session_just_switches() {
   assert_equal '' "$(new_session_line)" 'no second session created'
   assert_equal '' "$(grep '^new-window ' "$TMUX_LOG" || true)" 'no claude started next to the live one'
   assert_equal "switch-client | -t | $LIFECYCLE_ID" "$(tail -n 1 "$TMUX_LOG")" 'switches to the existing session'
-  assert_equal 'false' "$(manifest_get "$LIFECYCLE_ID" .parked)" 'parked cleared'
 }
 
 test_resume_restarts_claude_in_surviving_session() {
@@ -1896,16 +1860,6 @@ test_resume_restarts_claude_in_surviving_session() {
 switch-client | -t | $LIFECYCLE_ID" "$(tail -n 2 "$TMUX_LOG")" 'selects the new window by id, then switches'
 }
 
-test_parked_adhoc_task_survives_end() {
-  reset_cli_state
-  local id
-  id="$(make_adhoc "$TEST_SESSION_ID" work)"
-  write_state_file "$TEST_SESSION_ID" '%7' working
-  STUB_SESSIONS='work' STUB_LIVE_PANES='%7' STUB_PANE_SESSION='work' "$TASK_BIN" park "$id"
-  assert_equal 'true|false' "$(manifest_get "$id" '"\(.parked)|\(.ephemeral)"')" 'parking keeps the task'
-  "$TASK_BIN" _end "$TEST_SESSION_ID"
-  assert_file "$CLAUDE_TASKS_DIR/$id.json" 'SessionEnd does not archive a parked ad hoc task'
-}
 
 test_done_removes_safe_keeps_unsafe() {
   lifecycle_task_fixture
@@ -1999,34 +1953,13 @@ adhoc_with_pane() {
   export STUB_SESSIONS='work' STUB_LIVE_PANES='%7'
 }
 
-test_kill_window_requires_claude_pane_of_the_task() {
+test_kill_window_accepts_claude_running_as_node() {
   reset_cli_state
   adhoc_with_pane
-  assert_matches '^0
-task: not killing pane %7: it runs zsh, not claude node$' \
-    "$(STUB_PANE_SESSION=work STUB_PANE_COMMAND=zsh run_task park "$ADHOC_ID")" 'a stale non-claude pane is skipped'
-  assert_equal '0' "$(grep -c '^kill-' "$TMUX_LOG" || true)" 'a pane not running claude is not killed'
-  assert_equal 'true' "$(manifest_get "$ADHOC_ID" .parked)" 'park still recorded'
-  reset_cli_state
-  adhoc_with_pane
-  STUB_PANE_SESSION=work STUB_PANE_COMMAND=node "$TASK_BIN" park "$ADHOC_ID"
+  STUB_PANE_SESSION=work STUB_PANE_COMMAND=node "$TASK_BIN" done "$ADHOC_ID" >/dev/null
   assert_equal 'kill-window | -t | %7' "$(grep '^kill-' "$TMUX_LOG")" 'claude running as node is killed'
 }
 
-test_park_refuses_claude_pane_in_another_session() {
-  reset_cli_state
-  adhoc_with_pane
-  local before result
-  before="$(cat "$CLAUDE_TASKS_DIR/$ADHOC_ID.json")"
-  result="$(STUB_PANE_SESSION=renamed STUB_PANE_COMMAND=claude run_task park "$ADHOC_ID")"
-  assert_equal '1' "$(head -n 1 <<<"$result")" 'park fails'
-  assert_matches 'pane %7 runs claude but is in session renamed, not work' "$result" 'says why'
-  assert_equal "$before" "$(cat "$CLAUDE_TASKS_DIR/$ADHOC_ID.json")" 'manifest unchanged'
-  assert_equal '0' "$(grep -c '^kill-' "$TMUX_LOG" || true)" 'nothing killed'
-  result="$(STUB_PANE_COMMAND=claude run_task park "$ADHOC_ID")"
-  assert_equal '1' "$(head -n 1 <<<"$result")" 'a live pane tmux cannot describe also fails park'
-  assert_equal "$before" "$(cat "$CLAUDE_TASKS_DIR/$ADHOC_ID.json")" 'manifest still unchanged'
-}
 
 test_done_refuses_claude_pane_in_another_session() {
   reset_cli_state
@@ -2041,6 +1974,9 @@ test_done_refuses_claude_pane_in_another_session() {
   assert_equal "$worktree" "$(manifest_get "$ADHOC_ID" '.repos["api-server"].worktree')" 'worktree still recorded'
   assert_file "$CLAUDE_TASKS_DIR/$ADHOC_ID.json" 'manifest stays active'
   assert_equal '0' "$(grep -c '^kill-' "$TMUX_LOG" || true)" 'nothing killed'
+  result="$(STUB_PANE_COMMAND=claude run_task done "$ADHOC_ID")"
+  assert_equal '1' "$(head -n 1 <<<"$result")" 'a live pane tmux cannot describe also fails done'
+  assert_file "$worktree" 'worktree still untouched'
 }
 
 test_done_proceeds_past_stale_non_claude_pane() {
@@ -2103,7 +2039,6 @@ test_sweep_only_scratch_and_inactive() {
   sweep_task t-eeeeee '["debug"]' sess-e '%5' idle
   sweep_task t-ffffff '["ops","scratch"]' sess-f '%6' idle
   sweep_task t-abcdef '["scratch"]' sess-p '%4' working
-  manifest_set t-abcdef .parked true
   write_state_file sess-loose '%9' idle
   worktree="$(lease_via_cli t-ffffff api-server)"
   printf 'precious\n' >"$worktree/notes.txt"
@@ -2206,7 +2141,7 @@ TEST_FUNCTIONS=(
   test_add_prefers_repo_key_over_same_named_dir
   test_adhoc_manifest_is_never_ephemeral_without_session
   test_ls_merges_live_state
-  test_ls_marks_parked_and_paneless_dormant
+  test_ls_marks_paneless_dormant
   test_ls_includes_unregistered_live_sessions
   test_ls_cleans_orphaned_state_files
   test_ls_keeps_state_files_when_tmux_fails
@@ -2256,22 +2191,18 @@ TEST_FUNCTIONS=(
   test_open_unknown_repo_key_fails_and_reports
   test_open_failure_message_escapes_hash
   test_open_tmux_failure_exits_non_zero
-  test_park_kills_owned_session_only
-  test_park_adhoc_kills_window
   test_resume_rebuilds_add_dirs
   test_resume_falls_back_to_fresh_claude
   test_resume_adhoc_gets_own_session
-  test_resume_parked_live_session_just_switches
+  test_resume_live_session_just_switches
   test_resume_restarts_claude_in_surviving_session
-  test_parked_adhoc_task_survives_end
   test_done_removes_safe_keeps_unsafe
   test_done_archives_when_all_removed
   test_done_refreshes_before_checking
   test_done_keeps_worktree_when_fetch_fails
   test_done_prunes_missing_worktree_dir
   test_done_adhoc_kills_window
-  test_kill_window_requires_claude_pane_of_the_task
-  test_park_refuses_claude_pane_in_another_session
+  test_kill_window_accepts_claude_running_as_node
   test_done_refuses_claude_pane_in_another_session
   test_done_proceeds_past_stale_non_claude_pane
   test_done_glab_cannot_eat_the_remaining_repos

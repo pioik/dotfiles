@@ -37,7 +37,6 @@ usage: task create
        task meta <id>
        task filter [--get]
        task open --shell|--nvim|--review <id> [repo-key]
-       task park <id>
        task resume <id>
        task done <id>
        task sweep
@@ -674,7 +673,6 @@ main() {
     meta) cmd_meta "$@" ;;
     filter) cmd_filter "$@" ;;
     open) cmd_open "$@" ;;
-    park) cmd_park "$@" ;;
     resume) cmd_resume "$@" ;;
     done) cmd_done "$@" ;;
     sweep) cmd_sweep "$@" ;;

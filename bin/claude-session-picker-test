@@ -163,7 +163,7 @@ add_row() {
 write_manifest() {
   mkdir -p "$CLAUDE_TASKS_DIR"
   "$JQ" -n --arg id "$1" "{id: \$id, title: \"Manifest title\", ticket: \"PLAT-7\", prio: \"high\",
-    tags: [\"debug\"], parked: true, launch_dir: \"/l\", session_id: \"s\",
+    tags: [\"debug\"], launch_dir: \"/l\", session_id: \"s\",
     repos: {api: {main: \"/m\", worktree: \"/w\", start_commit: \"abc\"}}} + $2" \
     > "$CLAUDE_TASKS_DIR/$1.json"
 }
@@ -191,8 +191,8 @@ test_dormant_last() {
   add_row live idle low 100
   add_row newlow dormant low 900
   add_row oldhigh dormant high 200
-  add_row parked idle high 950 '{dormant: true}'
-  assert_equal 'live parked oldhigh newlow' "$(row_ids)" \
+  add_row quiet idle high 950 '{dormant: true}'
+  assert_equal 'live quiet oldhigh newlow' "$(row_ids)" \
     'dormant rows go last, by prio then recency, whatever their state'
 }
 
@@ -271,7 +271,7 @@ test_header_shows_filter() {
   local header
   header="$(STUB_FILTER='high,medium|scratch' "$PICKER" --header)"
   assert_equal 'filter: high,medium · scratch' "$(head -n1 <<<"$header")" 'header line 1 names the filter'
-  assert_equal '⏎ jump  ctrl-c new  ctrl-t meta  ctrl-s filter  ctrl-r rename  ctrl-z park  ctrl-x done  ctrl-l clean up' \
+  assert_equal '⏎ jump  ctrl-c new  ctrl-t meta  ctrl-s filter  ctrl-r rename  ctrl-x done  ctrl-l clean up' \
     "$(sed -n 2p <<<"$header")" 'header line 2 lists the keys'
   header="$("$PICKER" --header)"
   assert_equal 'filter: any · any' "$(head -n1 <<<"$header")" 'empty filter groups read any'
@@ -344,11 +344,11 @@ test_sweep_wrapper_pauses_only_on_skipped() {
 
 test_task_keys_ignore_unregistered_rows() {
   reset_state
-  "$PICKER" --park '' || true
-  assert_equal '' "$(cat "$TASK_LOG")" 'park on an unregistered row does not call task'
+  "$PICKER" --meta '' || true
+  assert_equal '' "$(cat "$TASK_LOG")" 'meta on an unregistered row does not call task'
   assert_contains 'display-message' "$(cat "$TMUX_LOG")" 'the user is told why'
-  "$PICKER" --park t1
-  assert_contains 'park t1' "$(cat "$TASK_LOG")" 'park on a task row calls task park'
+  "$PICKER" --meta t1
+  assert_contains 'meta t1' "$(cat "$TASK_LOG")" 'meta on a task row calls task meta'
 }
 
 # The edit guard hook adds dirs to a task; the picker binds only ctrl keys.
