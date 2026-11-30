@@ -344,12 +344,6 @@ test_task_keys_ignore_unregistered_rows() {
   assert_contains 'park t1' "$(cat "$TASK_LOG")" 'park on a task row calls task park'
 }
 
-test_open_row_uses_task_open_for_tasks() {
-  reset_state
-  "$PICKER" --open-row nvim t1 "$LIVE_PANE"
-  assert_equal 'open --nvim t1' "$(cat "$TASK_LOG")" 'task row opens via task open'
-}
-
 test_add_runs_task_add_for_the_row() {
   reset_state
   STUB_FZF_CHOICE="$TEST_ROOT/repo" "$PICKER" --add t1 < /dev/null > /dev/null
@@ -372,13 +366,12 @@ test_rows_use_the_full_width() {
   assert_not_contains '--preview' "$(cat "$FZF_LOG")" 'no preview window takes width from the rows'
 }
 
-test_open_row_falls_back_to_pane_for_unregistered() {
+# Windows open from inside a session (prefix e o/v/r), not from the picker.
+test_picker_has_no_open_keys() {
   reset_state
-  local cwd="$TEST_ROOT/api-server"; mkdir -p "$cwd"
-  write_session s1 '{}' "$cwd"
-  STUB_WINDOWS='@5 api-server:sh' STUB_PANE_PATH="$TEST_ROOT" "$PICKER" --open-row shell '' "$LIVE_PANE"
-  assert_contains 'select-window -t @5' "$(cat "$TMUX_LOG")" 'unregistered row opens at its pane like today'
-  assert_equal '' "$(cat "$TASK_LOG")" 'no task open for an unregistered row'
+  "$PICKER" < /dev/null > /dev/null
+  assert_not_contains 'open' "$(cat "$FZF_LOG")" 'no open binding'
+  assert_not_contains 'ctrl-o' "$("$PICKER" --header)" 'no open hint'
 }
 
 test_open_pane_opens_the_pane_task() {
@@ -530,13 +523,12 @@ run_suite() {
   test_done_wrapper_pauses_only_on_kept
   test_sweep_wrapper_pauses_only_on_skipped
   test_task_keys_ignore_unregistered_rows
-  test_open_row_uses_task_open_for_tasks
-  test_open_row_falls_back_to_pane_for_unregistered
   test_open_pane_opens_the_pane_task
   test_open_pane_falls_back_to_the_pane_cwd
   test_add_runs_task_add_for_the_row
   test_rename_prefills_title
   test_rows_use_the_full_width
+  test_picker_has_no_open_keys
   test_open_reuses_existing_window
   test_open_creates_window_at_cwd
   test_open_review_delegates_to_review_script
