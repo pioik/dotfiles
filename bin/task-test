@@ -840,9 +840,50 @@ test_new_applies_prio_and_tags() {
   assert_equal '2' "$(status_of "$TASK_BIN" new --tags debug,nope "$FIXTURE_MAIN")" 'unknown tag is a usage error'
   assert_equal '2' "$(status_of "$TASK_BIN" new --bogus "$FIXTURE_MAIN")" 'unknown option is a usage error'
   assert_equal '1' "$(status_of "$TASK_BIN" new "$TEST_ROOT/no-such-dir")" 'missing repo dir fails'
-  mkdir -p "$TEST_ROOT/plain-dir"
-  assert_equal '1' "$(status_of "$TASK_BIN" new "$TEST_ROOT/plain-dir")" 'non-repo dir fails'
   assert_equal "$id" "$(manifest_ids)" 'failed calls create no manifest'
+}
+
+# A dir outside git joins a task as a plain dir: recorded as is, never leased.
+make_plain_dir() {
+  mkdir -p "$TEST_ROOT/plain-dir"
+  PLAIN_DIR="$(cd "$TEST_ROOT/plain-dir" && pwd -P)"
+}
+
+test_new_accepts_a_plain_dir() {
+  reset_cli_state
+  make_plain_dir
+  "$TASK_BIN" new "$TEST_ROOT/plain-dir" "$FIXTURE_MAIN" >/dev/null
+  local id
+  id="$(manifest_ids)"
+  assert_equal "$PLAIN_DIR|true|null" \
+    "$(manifest_get "$id" '.repos["plain-dir"] | [.main, (.plain|tostring), (.worktree|tostring)] | join("|")')" \
+    'plain dir recorded with its physical path, marked plain, no worktree'
+  assert_equal 'null' "$(manifest_get "$id" '.repos["api-server"].plain')" 'a git repo is not marked plain'
+  assert_matches "^new-session \| -ds \| $id \| -c \| $PLAIN_DIR \| " "$(new_session_line)" \
+    'claude starts in the plain dir'
+}
+
+test_add_plain_dir_needs_no_worktree() {
+  reset_cli_state
+  make_plain_dir
+  manifest_create t-aaaaaa "$FIXTURE_TOPLEVEL"
+  assert_equal "$PLAIN_DIR" "$(CLAUDE_TASK_ID=t-aaaaaa "$TASK_BIN" add "$TEST_ROOT/plain-dir")" \
+    'add prints the plain dir itself'
+  assert_equal 'true|null' \
+    "$(manifest_get t-aaaaaa '.repos["plain-dir"] | [(.plain|tostring), (.worktree|tostring)] | join("|")')" \
+    'plain dir registered without a worktree'
+  assert_equal "$PLAIN_DIR" "$(CLAUDE_TASK_ID=t-aaaaaa "$TASK_BIN" add plain-dir)" 'add by key prints it again'
+  assert_equal '' "$(ls "$CLAUDE_WORKTREES_ROOT" 2>/dev/null)" 'no worktree leased'
+}
+
+test_adhoc_in_a_plain_dir_marks_it_plain() {
+  reset_cli_state
+  make_plain_dir
+  local id
+  id="$("$TASK_BIN" _adhoc "$TEST_SESSION_ID" "$PLAIN_DIR" work)"
+  assert_equal "$PLAIN_DIR|true|plain-dir" \
+    "$(manifest_get "$id" '[.repos["plain-dir"].main, (.repos["plain-dir"].plain|tostring), .primary] | join("|")')" \
+    'ad hoc task in a plain dir records it as plain'
 }
 
 test_new_attaches_outside_tmux() {
@@ -1143,6 +1184,18 @@ test_context_lists_repos_and_rule() {
   expected="You are working on task t-aaaaaa. Repos: api-server: main checkout $FIXTURE_TOPLEVEL, worktree none; frontend: main checkout $SECOND_REPO, worktree /w/frontend-t-aaaaaa
 Do not edit files in a main checkout. Before the first edit in a repo, run \`task add <repo>\` and work in the printed path. Do not run \`git worktree add\` yourself. Do not start \`claude\` from your shell tools; it would not be part of this task."
   assert_equal "$expected" "$("$TASK_BIN" _context t-aaaaaa)" 'context text'
+}
+
+test_context_names_plain_dirs() {
+  reset_cli_state
+  make_plain_dir
+  manifest_create t-aaaaaa "$FIXTURE_TOPLEVEL" "$PLAIN_DIR"
+  manifest_update t-aaaaaa '.repos["plain-dir"].plain = true'
+  local expected
+  expected="You are working on task t-aaaaaa. Repos: api-server: main checkout $FIXTURE_TOPLEVEL, worktree none; plain-dir: plain directory $PLAIN_DIR (no git)
+Do not edit files in a main checkout. Before the first edit in a repo, run \`task add <repo>\` and work in the printed path. Do not run \`git worktree add\` yourself. Do not start \`claude\` from your shell tools; it would not be part of this task.
+Edit plain directories in place; they have no worktree."
+  assert_equal "$expected" "$("$TASK_BIN" _context t-aaaaaa)" 'plain dir named as such, with its rule'
 }
 
 setup_git_sandbox
@@ -2044,6 +2097,9 @@ TEST_FUNCTIONS=(
   test_remove_refuses_untracked_hidden_by_config
   test_new_creates_manifest_and_tmux_session
   test_new_applies_prio_and_tags
+  test_new_accepts_a_plain_dir
+  test_add_plain_dir_needs_no_worktree
+  test_adhoc_in_a_plain_dir_marks_it_plain
   test_new_attaches_outside_tmux
   test_add_resolves_task_from_env
   test_add_resolves_task_from_pane
@@ -2064,6 +2120,7 @@ TEST_FUNCTIONS=(
   test_rename_sets_user_title_and_clears_ephemeral
   test_adhoc_and_end_lifecycle
   test_context_lists_repos_and_rule
+  test_context_names_plain_dirs
   test_meta_priority_is_single_select
   test_meta_tag_toggles
   test_filter_priorities_multi_select

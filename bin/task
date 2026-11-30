@@ -87,17 +87,19 @@ main_checkout_of() {
   fi
 }
 
-# repo_main_checkout <dir>: main_checkout_of an existing directory, with errors.
-repo_main_checkout() {
+# task_dir_main <dir>: main_checkout_of an existing directory; a directory
+# outside git is a plain dir and stands for itself (its physical path).
+task_dir_main() {
   local dir="$1"
   if [ ! -d "$dir" ]; then
     printf 'task: not a directory: %s\n' "$dir" >&2
     return 1
   fi
-  if ! main_checkout_of "$dir"; then
-    printf 'task: not a git repository: %s\n' "$dir" >&2
-    return 1
-  fi
+  main_checkout_of "$dir" || (cd "$dir" && pwd -P)
+}
+
+is_plain_dir() {
+  ! git -C "$1" rev-parse --git-dir >/dev/null 2>&1
 }
 
 # --- validation ----------------------------------------------------------------
@@ -166,18 +168,20 @@ switch_to() {
   fi
 }
 
-# Resolves repo dirs to their top levels (into NEW_MAINS), refusing two repos
-# that would share one key.
+# Resolves repo dirs to their top levels (into NEW_MAINS, the plain dirs'
+# keys into NEW_PLAIN_KEYS), refusing two repos that would share one key.
 resolve_new_mains() {
   local dir main keys=" "
   NEW_MAINS=()
+  NEW_PLAIN_KEYS=()
   for dir in "$@"; do
-    main="$(repo_main_checkout "$dir")" || exit 1
+    main="$(task_dir_main "$dir")" || exit 1
     case "$keys" in
       *" $(repo_key "$main") "*) die "two repos share the key $(repo_key "$main"): $dir" ;;
     esac
     keys+="$(repo_key "$main") "
     NEW_MAINS+=("$main")
+    if is_plain_dir "$main"; then NEW_PLAIN_KEYS+=("$(repo_key "$main")"); fi
   done
 }
 
@@ -206,8 +210,10 @@ cmd_new() {
   id="$(manifest_new_id)"
   session_id="$(new_session_id)"
   manifest_create "$id" "${NEW_MAINS[@]}" || exit 1
-  manifest_update "$id" '(if $prio != "" then .prio = $prio else . end) | .tags = $tags' \
-    --arg prio "$prio" --argjson tags "$tags" || exit 1
+  manifest_update "$id" '(if $prio != "" then .prio = $prio else . end) | .tags = $tags
+    | reduce $plain[] as $key (.; .repos[$key].plain = true)' \
+    --arg prio "$prio" --argjson tags "$tags" \
+    --argjson plain "$("$JQ" -cn '$ARGS.positional' --args "${NEW_PLAIN_KEYS[@]}")" || exit 1
   manifest_link_session "$id" "$session_id" "${NEW_MAINS[0]}" || exit 1
   if ! start_task_session "$id" "$session_id" "${NEW_MAINS[@]}"; then
     manifest_archive "$id" || true
@@ -258,10 +264,11 @@ resolve_current_task() {
   printf '%s\n' "$id"
 }
 
-# add_repo_dir <id> <dir>: registers the dir's repo with the task; prints its key.
+# add_repo_dir <id> <dir>: registers the dir's repo (or the plain dir) with
+# the task; prints its key.
 add_repo_dir() {
   local id="$1" main key registered
-  main="$(repo_main_checkout "$2")" || return 1
+  main="$(task_dir_main "$2")" || return 1
   key="$(repo_key "$main")"
   registered="$(manifest_query "$id" '.repos[$key].main // empty' --arg key "$key")" || return 1
   if [ -n "$registered" ] && [ "$registered" != "$main" ]; then
@@ -269,15 +276,22 @@ add_repo_dir() {
     return 1
   fi
   manifest_add_repo "$id" "$main" || return 1
+  if is_plain_dir "$main"; then
+    manifest_update "$id" '.repos[$key].plain = true' --arg key "$key" || return 1
+  fi
   printf '%s\n' "$key"
 }
 
 # ensure_worktree <id> <key>: prints the repo's worktree, leasing one if the
-# task has none (or its directory is gone).
+# task has none (or its directory is gone); a plain dir is its own work dir.
 ensure_worktree() {
   local id="$1" key="$2" main existing lease path start
   main="$(manifest_query "$id" '.repos[$key].main // empty' --arg key "$key")" || return 1
   [ -n "$main" ] || { printf 'task: %s has no repo %s\n' "$id" "$key" >&2; return 1; }
+  if [ "$(manifest_query "$id" '.repos[$key].plain == true' --arg key "$key")" = true ]; then
+    printf '%s\n' "$main"
+    return 0
+  fi
   existing="$(manifest_query "$id" '.repos[$key].worktree // empty' --arg key "$key")" || return 1
   if [ -n "$existing" ] && [ -d "$existing" ]; then
     printf '%s\n' "$existing"
@@ -495,15 +509,20 @@ adhoc_fields() {
 
 cmd_adhoc() {
   require_arg_count 3 3 "$#"
-  local session_id="$1" cwd="$2" tmux_session="$3" id main
+  local session_id="$1" cwd="$2" tmux_session="$3" id main fields
   [ -n "$session_id" ] || usage
   id="$(manifest_find_by_session "$session_id")"
   if [ -z "$id" ]; then
     main="$(main_checkout_of "$cwd")" || main="$cwd"
+    fields="$(adhoc_fields "$session_id" "$cwd" "$tmux_session")"
+    if is_plain_dir "$main"; then
+      fields="$("$JQ" -c --arg key "$(repo_key "$main")" --arg main "${main%/}" \
+        '.repos = {($key): {main: $main, worktree: null, plain: true}}' <<<"$fields")"
+    fi
     id="$(manifest_new_id)"
     # One write: `task ls` archives an ephemeral manifest it cannot link to a
     # live session, so it must never be visible without its session_id.
-    manifest_create_with_fields "$id" "$(adhoc_fields "$session_id" "$cwd" "$tmux_session")" "$main" ||
+    manifest_create_with_fields "$id" "$fields" "$main" ||
       exit 1
   fi
   printf '%s\n' "$id"
@@ -526,9 +545,13 @@ cmd_context() {
   manifest_query "$1" "$JQ_REPO_KEYS"'
     . as $task
     | [repo_keys[] as $key | $task.repos[$key]
-       | "\($key): main checkout \(.main), worktree \(.worktree // "none")"]
+       | if .plain then "\($key): plain directory \(.main) (no git)"
+         else "\($key): main checkout \(.main), worktree \(.worktree // "none")" end]
     | "You are working on task \($task.id). Repos: \(join("; "))"' || exit 1
   printf '%s\n' 'Do not edit files in a main checkout. Before the first edit in a repo, run `task add <repo>` and work in the printed path. Do not run `git worktree add` yourself. Do not start `claude` from your shell tools; it would not be part of this task.'
+  if [ "$(manifest_query "$1" '[.repos[] | select(.plain)] | length > 0')" = true ]; then
+    printf '%s\n' 'Edit plain directories in place; they have no worktree.'
+  fi
 }
 
 main() {
