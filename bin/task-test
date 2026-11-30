@@ -1198,6 +1198,100 @@ Edit the plain directories listed above in place; they have no worktree."
   assert_equal "$expected" "$("$TASK_BIN" _context t-aaaaaa)" 'plain dir named as such, with its rule'
 }
 
+# --- task _guard-edit ----------------------------------------------------------------
+
+# write_picker_dirs <dir>...: the `task create` candidates _guard-edit sees.
+write_picker_dirs() {
+  PICKER_DIRS_BIN="$TEST_ROOT/picker-dirs"
+  printf '#!/usr/bin/env bash\n' >"$PICKER_DIRS_BIN"
+  [ "$#" -eq 0 ] || printf 'printf "%%s\\n" %q\n' "$@" >>"$PICKER_DIRS_BIN"
+  chmod +x "$PICKER_DIRS_BIN"
+}
+
+# TEST_ROOT is itself below the temp dir, which _guard-edit never guards.
+guard_edit() {
+  mkdir -p "$TEST_ROOT/scratch"
+  TMPDIR="$TEST_ROOT/scratch" CREATE_DIRS_BIN="$PICKER_DIRS_BIN" \
+    "$TASK_BIN" _guard-edit "$TEST_SESSION_ID" "$1"
+}
+
+test_guard_edit_ignores_sessions_without_a_task() {
+  reset_cli_state
+  write_picker_dirs "$FIXTURE_TOPLEVEL"
+  assert_equal '0' "$(status_of guard_edit "$FIXTURE_TOPLEVEL/README")" 'no task: the guard succeeds'
+  assert_equal '' "$(guard_edit "$FIXTURE_TOPLEVEL/README" 2>&1)" 'and prints nothing'
+  assert_no_file "$CLAUDE_WORKTREES_ROOT" 'nothing leased'
+}
+
+test_guard_edit_moves_main_checkout_edits_to_the_worktree() {
+  reset_cli_state
+  local id worktree
+  id="$(make_adhoc "$TEST_SESSION_ID")"
+  write_picker_dirs "$FIXTURE_TOPLEVEL"
+  worktree="$CLAUDE_WORKTREES_ROOT/api-server-$id"
+  assert_equal "$FIXTURE_TOPLEVEL is a main checkout. Task $id works on api-server in $worktree, so edit $worktree/src/new.txt instead." \
+    "$(guard_edit "$FIXTURE_TOPLEVEL/src/new.txt")" 'a main checkout edit is sent to the worktree'
+  assert_equal "$worktree" "$(manifest_get "$id" '.repos["api-server"].worktree')" 'the worktree is leased'
+  assert_equal '' "$(guard_edit "$worktree/src/new.txt")" 'the worktree edit goes ahead'
+}
+
+test_guard_edit_adds_a_repo_outside_the_task() {
+  reset_cli_state
+  make_plain_dir
+  local id worktree
+  id="$("$TASK_BIN" _adhoc "$TEST_SESSION_ID" "$PLAIN_DIR" work)"
+  write_picker_dirs "$PLAIN_DIR" "$FIXTURE_TOPLEVEL"
+  worktree="$CLAUDE_WORKTREES_ROOT/api-server-$id"
+  assert_matches "edit $worktree/README instead\.$" "$(guard_edit "$FIXTURE_TOPLEVEL/README")" \
+    'the edit is sent to a new worktree'
+  assert_equal "$FIXTURE_TOPLEVEL|$worktree" \
+    "$(manifest_get "$id" '.repos["api-server"] | [.main, .worktree] | join("|")')" 'the repo joins the task'
+}
+
+test_guard_edit_registers_a_plain_picker_dir() {
+  reset_cli_state
+  make_plain_dir
+  local id
+  id="$(make_adhoc "$TEST_SESSION_ID")"
+  write_picker_dirs "$FIXTURE_TOPLEVEL" "$PLAIN_DIR"
+  assert_equal '' "$(guard_edit "$PLAIN_DIR/notes/today.md")" 'a plain dir edit goes ahead'
+  assert_equal "$PLAIN_DIR|true" \
+    "$(manifest_get "$id" '.repos["plain-dir"] | [.main, (.plain|tostring)] | join("|")')" 'the plain dir joins the task'
+  assert_no_file "$CLAUDE_WORKTREES_ROOT" 'nothing leased'
+}
+
+test_guard_edit_leaves_unguarded_paths_alone() {
+  reset_cli_state
+  make_plain_dir
+  local id linked="$TEST_ROOT/git/linked"
+  id="$(make_adhoc "$TEST_SESSION_ID")"
+  git -C "$FIXTURE_MAIN" worktree add -q --detach "$linked"
+  write_picker_dirs
+  assert_equal '' "$(guard_edit "$FIXTURE_TOPLEVEL/README")" 'a repo outside the picker dirs'
+  assert_equal '' "$(guard_edit "$PLAIN_DIR/x.md")" 'a plain dir outside the picker dirs'
+  mkdir -p "$TEST_ROOT/scratch/notes"
+  write_picker_dirs "$FIXTURE_TOPLEVEL" "$(cd "$TEST_ROOT/scratch/notes" && pwd -P)"
+  assert_equal '' "$(guard_edit "$FIXTURE_TOPLEVEL/docs/superpowers/plans/p.md")" 'plans and specs'
+  assert_equal '' "$(guard_edit "$TEST_ROOT/scratch/notes/x.md")" 'the temp dir, even as a picker dir'
+  assert_equal '' "$(guard_edit "$linked/README")" 'a linked worktree'
+  assert_equal '' "$(guard_edit README)" 'a relative path'
+  assert_equal 'null' "$(manifest_get "$id" '.repos["api-server"].worktree')" 'nothing leased'
+  assert_equal '["api-server"]' "$(manifest_get "$id" '.repos | keys' | "$JQ" -c .)" 'nothing registered'
+}
+
+test_guard_edit_fails_when_the_dir_cannot_join() {
+  reset_cli_state
+  make_plain_dir
+  local id clash="$TEST_ROOT/clash/api-server" status=0
+  mkdir -p "$clash"
+  clash="$(cd "$clash" && pwd -P)"
+  id="$("$TASK_BIN" _adhoc "$TEST_SESSION_ID" "$clash" work)"
+  write_picker_dirs "$FIXTURE_TOPLEVEL"
+  guard_edit "$FIXTURE_TOPLEVEL/README" >/dev/null 2>&1 || status=$?
+  assert_equal '1' "$status" 'a repo key clash fails the guard'
+  assert_equal "$clash" "$(manifest_get "$id" '.repos["api-server"].main')" 'the task keeps its dir'
+}
+
 setup_git_sandbox
 
 # --- screens, filter and task meta / task filter -----------------------------------
@@ -2121,6 +2215,12 @@ TEST_FUNCTIONS=(
   test_adhoc_and_end_lifecycle
   test_context_lists_repos_and_rule
   test_context_names_plain_dirs
+  test_guard_edit_ignores_sessions_without_a_task
+  test_guard_edit_moves_main_checkout_edits_to_the_worktree
+  test_guard_edit_adds_a_repo_outside_the_task
+  test_guard_edit_registers_a_plain_picker_dir
+  test_guard_edit_leaves_unguarded_paths_alone
+  test_guard_edit_fails_when_the_dir_cannot_join
   test_meta_priority_is_single_select
   test_meta_tag_toggles
   test_filter_priorities_multi_select

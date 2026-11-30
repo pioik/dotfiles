@@ -49,6 +49,7 @@ internal (for the Claude Code hook and the picker):
        task _id-for-session <session-id>
        task _id-for-pane <tmux-pane>
        task _context <id>
+       task _guard-edit <session-id> <file>
 EOF
   exit "$USAGE_STATUS"
 }
@@ -539,6 +540,112 @@ cmd_end() {
   fi
 }
 
+# --- edit guard ------------------------------------------------------------------
+
+# Plans and specs are written in the main checkout on purpose.
+EDIT_GUARD_FREE_SUBDIR='docs/superpowers'
+
+# nearest_dir <path>: the deepest existing directory on <path>'s way to /.
+nearest_dir() {
+  local dir="${1%/*}"
+  while [ -n "$dir" ] && [ ! -d "$dir" ]; do
+    dir="${dir%/*}"
+  done
+  printf '%s\n' "${dir:-/}"
+}
+
+# physical_path <absolute-path>: the path with its existing part resolved
+# physically, so symlinked spellings compare equal to the manifest's paths.
+physical_path() {
+  local dir physical
+  dir="$(nearest_dir "$1")"
+  physical="$(cd "$dir" && pwd -P)" || return 1
+  printf '%s%s\n' "${physical%/}" "${1#"${dir%/}"}"
+}
+
+# is_within <path> <dir>: <path> is <dir> or below it.
+is_within() {
+  case "$1/" in
+    "${2%/}/"*) return 0 ;;
+  esac
+  return 1
+}
+
+# Temp dirs (Claude's scratchpad) and ~/.claude (memory, settings, skills)
+# never join a task.
+is_free_edit_path() {
+  local root
+  for root in /tmp "${TMPDIR:-/tmp}" "$HOME/.claude"; do
+    [ -d "$root" ] || continue
+    if is_within "$1" "$(cd "$root" && pwd -P)"; then return 0; fi
+  done
+  return 1
+}
+
+# The task's worktrees and plain dirs.
+is_task_dir_path() {
+  local dir
+  while IFS= read -r dir; do
+    [ -d "$dir" ] || continue
+    if is_within "$2" "$(cd "$dir" && pwd -P)"; then return 0; fi
+  done < <(manifest_query "$1" '.repos[] | if .plain then .main else (.worktree // empty) end')
+  return 1
+}
+
+# picker_dir_containing <path>: the deepest `task create` candidate dir that
+# is <path> or one of its ancestors; fails when there is none.
+picker_dir_containing() {
+  local dir best=''
+  while IFS= read -r dir; do
+    if is_within "$1" "$dir" && [ "${#dir}" -gt "${#best}" ]; then best="$dir"; fi
+  done < <("$CREATE_DIRS_BIN" 2>/dev/null || true)
+  [ -n "$best" ] && printf '%s\n' "${best%/}"
+}
+
+# An edit in a picker repo's main checkout gets the task's worktree for that
+# repo (leased now if need be) and the reason to move there. A linked
+# worktree is not a main checkout.
+guard_repo_edit() {
+  local id="$1" path="$2" dir main key worktree
+  dir="$(nearest_dir "$path")"
+  main="$(main_checkout_of "$dir")" || return 0
+  [ "$(git -C "$dir" rev-parse --show-toplevel)" = "$main" ] || return 0
+  picker_dir_containing "$main" >/dev/null || return 0
+  ! is_within "$path" "$main/$EDIT_GUARD_FREE_SUBDIR" || return 0
+  key="$(add_repo_dir "$id" "$main")" || exit 1
+  worktree="$(ensure_worktree "$id" "$key")" || exit 1
+  printf '%s is a main checkout. Task %s works on %s in %s, so edit %s instead.\n' \
+    "$main" "$id" "$key" "$worktree" "$worktree${path#"$main"}"
+}
+
+# An edit in a plain picker dir registers that dir with the task.
+guard_plain_edit() {
+  local dir
+  dir="$(picker_dir_containing "$2")" || return 0
+  add_repo_dir "$1" "$dir" >/dev/null || exit 1
+}
+
+# _guard-edit <session-id> <file>: keeps the session's edits inside its task.
+# A file in a `task create` candidate dir outside the task brings that dir
+# into the task. Prints why the edit must go elsewhere; nothing when it may go
+# ahead, as for any session without a task.
+cmd_guard_edit() {
+  require_arg_count 2 2 "$#"
+  local id path
+  id="$(manifest_find_by_session "$1")"
+  [ -n "$id" ] || return 0
+  case "$2" in
+    /*) path="$(physical_path "$2")" || return 0 ;;
+    *) return 0 ;;
+  esac
+  if is_free_edit_path "$path" || is_task_dir_path "$id" "$path"; then return 0; fi
+  if is_plain_dir "$(nearest_dir "$path")"; then
+    guard_plain_edit "$id" "$path"
+  else
+    guard_repo_edit "$id" "$path"
+  fi
+}
+
 cmd_context() {
   require_arg_count 1 1 "$#"
   manifest_valid_id "$1" || exit 1
@@ -578,6 +685,7 @@ main() {
     _id-for-session) require_arg_count 1 1 "$#"; manifest_find_by_session "$1" ;;
     _id-for-pane) cmd_id_for_pane "$@" ;;
     _context) cmd_context "$@" ;;
+    _guard-edit) cmd_guard_edit "$@" ;;
     *) usage ;;
   esac
 }
