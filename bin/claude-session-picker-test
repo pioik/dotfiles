@@ -125,6 +125,7 @@ case "$1" in
   sweep) printf '%s\n' "${STUB_SWEEP_OUTPUT:-}" ;;
   resume) exit "${STUB_RESUME_STATUS:-0}" ;;
   _id-for-pane) printf '%s\n' "${STUB_PANE_TASK:-}" ;;
+  create) exit "${STUB_CREATE_STATUS:-0}" ;;
   meta) [ -z "${STUB_META_ERROR:-}" ] || printf '%s\n' "$STUB_META_ERROR" >&2; exit "${STUB_META_STATUS:-0}" ;;
 esac
 STUB
@@ -287,6 +288,16 @@ test_enter_jumps_live_and_resumes_dormant() {
   "$PICKER" --enter t2 "$LIVE_PANE"
   assert_contains "switch-client -t $STUB_SESSION" "$(cat "$TMUX_LOG")" 'live row jumps to its pane'
   assert_not_contains 'resume t2' "$(cat "$TASK_LOG")" 'live row is not resumed'
+}
+
+test_failed_create_pauses() {
+  reset_state
+  local output
+  output="$(STUB_CREATE_STATUS=1 "$PICKER" --create < /dev/null 2>&1 || true)"
+  assert_equal 'create' "$(cat "$TASK_LOG")" 'create runs task create'
+  assert_contains 'press any key' "$output" 'a failed create waits for a key'
+  output="$("$PICKER" --create < /dev/null)"
+  assert_not_contains 'press any key' "$output" 'a create that worked returns at once'
 }
 
 test_failed_resume_and_meta_pause() {
@@ -493,7 +504,7 @@ test_reported_failure_escapes_hash() {
 test_become_binds_hand_over_the_terminal() {
   reset_state
   "$PICKER" < /dev/null > /dev/null
-  assert_contains 'create </dev/tty)' "$(cat "$FZF_LOG")" 'task create reads keys from the terminal'
+  assert_contains '--create </dev/tty)' "$(cat "$FZF_LOG")" 'task create reads keys from the terminal'
   assert_contains '{2} </dev/tty)' "$(cat "$FZF_LOG")" 'enter reads keys from the terminal'
 }
 
@@ -520,6 +531,7 @@ run_suite() {
   test_enter_jumps_live_and_resumes_dormant
   test_unregistered_row_kills_only_its_pane
   test_failed_resume_and_meta_pause
+  test_failed_create_pauses
   test_done_wrapper_pauses_only_on_kept
   test_sweep_wrapper_pauses_only_on_skipped
   test_task_keys_ignore_unregistered_rows
