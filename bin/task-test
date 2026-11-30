@@ -364,6 +364,27 @@ setup_git_sandbox() {
   git config --global commit.gpgsign false
   git config --global protocol.file.allow always
   git config --global advice.detachedHead false
+  write_docker_stub
+}
+
+# A TASK_DOCKER stub: `ps` prints $STUB_DOCKER_PS ("<project>\t<working-dir>"
+# lines); `compose` logs its argv to $DOCKER_LOG and fails with
+# $STUB_DOCKER_DOWN_FAIL as its message when that is set.
+write_docker_stub() {
+  export TASK_DOCKER="$TEST_ROOT/stubs/docker"
+  export DOCKER_LOG="$TEST_ROOT/docker.log"
+  mkdir -p "${TASK_DOCKER%/*}"
+  cat >"$TASK_DOCKER" <<'STUB'
+#!/usr/bin/env bash
+case "$1" in
+  ps) [ -z "${STUB_DOCKER_PS:-}" ] || printf '%s\n' "$STUB_DOCKER_PS" ;;
+  compose)
+    printf '%s\n' "$*" >>"$DOCKER_LOG"
+    [ -z "${STUB_DOCKER_DOWN_FAIL:-}" ] || { printf '%s\n' "$STUB_DOCKER_DOWN_FAIL" >&2; exit 1; }
+    ;;
+esac
+STUB
+  chmod +x "$TASK_DOCKER"
 }
 
 # A bare origin with one commit on main, and a clone of it at $FIXTURE_MAIN.
@@ -590,6 +611,38 @@ test_release_refuses_what_is_not_a_worktree() {
     'the main checkout is refused'
   assert_file "$FIXTURE_MAIN/README" 'the main checkout stays'
   assert_equal '1' "$(status_of worktree_release "$FIXTURE_MAIN" "$LEASED_PATH")" 'a missing id is refused'
+}
+
+test_release_stops_compose_stacks_started_in_it() {
+  reset_git_fixture
+  lease_fixture_worktree
+  : >"$DOCKER_LOG"
+  local physical
+  physical="$(cd "$LEASED_PATH" && pwd -P)"
+  mkdir -p "$LEASED_PATH/tests"
+  export STUB_DOCKER_PS="own	$LEASED_PATH
+own	$LEASED_PATH/tests
+shared	$LEASED_PATH
+shared	/elsewhere
+other	/elsewhere"
+  assert_equal "0:stopped docker project own
+left docker project shared running: it also has containers outside $physical" "$(release_verdict)" 'one line per project started in the worktree'
+  assert_equal 'compose -p own down --volumes --remove-orphans' "$(cat "$DOCKER_LOG")" \
+    'only the project wholly inside the worktree is stopped'
+  unset STUB_DOCKER_PS
+}
+
+test_release_survives_docker_failures() {
+  reset_git_fixture
+  lease_fixture_worktree
+  export STUB_DOCKER_PS="own	$LEASED_PATH" STUB_DOCKER_DOWN_FAIL='daemon gone'
+  assert_equal '0:could not stop docker project own: daemon gone' "$(release_verdict)" \
+    'a failed down is reported'
+  assert_no_file "$LEASED_PATH" 'and the worktree is still released'
+  unset STUB_DOCKER_DOWN_FAIL
+  lease_fixture_worktree
+  assert_equal '0:' "$(TASK_DOCKER="$TEST_ROOT/no-such-docker" release_verdict)" 'no docker, nothing to stop'
+  unset STUB_DOCKER_PS
 }
 
 test_main_dir_of_a_worktree() {
@@ -2063,6 +2116,8 @@ TEST_FUNCTIONS=(
   test_release_keeps_worktree_it_cannot_save
   test_release_prunes_a_missing_dir
   test_release_refuses_what_is_not_a_worktree
+  test_release_stops_compose_stacks_started_in_it
+  test_release_survives_docker_failures
   test_main_dir_of_a_worktree
   test_orphans_are_leased_dirs_without_an_active_task
   test_new_creates_manifest_and_tmux_session

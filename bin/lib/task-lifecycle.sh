@@ -236,13 +236,21 @@ one_line() {
   tr '\n' ' ' <<<"$1" | sed 's/ *$//'
 }
 
+# prefix_lines <prefix> <text>: prints each line of <text> after <prefix>.
+prefix_lines() {
+  local line
+  while IFS= read -r line; do
+    printf '%s%s\n' "$1" "$line"
+  done <<<"$2"
+}
+
 # Records that the repo's worktree is gone.
 forget_worktree() {
   manifest_update "$1" '.repos[$key].worktree = null | del(.repos[$key].start_commit)' --arg key "$2"
 }
 
 # release_worktree <id> <key> <main> <worktree>: releases the worktree and
-# records it, printing "<key>: saved <branch>" for saved detached commits;
+# records it, printing each line the release reported as "<key>: <line>";
 # else prints "kept ..." and returns 1.
 release_worktree() {
   local id="$1" key="$2" main="$3" worktree="$4" output
@@ -250,7 +258,7 @@ release_worktree() {
     printf 'kept %s %s: %s\n' "$key" "$worktree" "$(one_line "$output")"
     return 1
   fi
-  [ -z "$output" ] || printf '%s: %s\n' "$key" "$(one_line "$output")"
+  [ -z "$output" ] || prefix_lines "$key: " "$output"
   forget_worktree "$id" "$key" || {
     printf 'kept %s %s: removed, but could not record it\n' "$key" "$worktree"
     return 1
@@ -326,7 +334,8 @@ sweep_order() {
 release_orphan() {
   local id="$1" path="$2" main output=''
   if main="$(worktree_main_dir "$path" 2>&1)" && output="$(worktree_release "$main" "$path" "$id" 2>&1)"; then
-    printf 'removed orphaned worktree %s%s\n' "$path" "${output:+ ($(one_line "$output"))}"
+    printf 'removed orphaned worktree %s\n' "$path"
+    [ -z "$output" ] || prefix_lines '  ' "$output"
   else
     printf 'skipped orphaned worktree %s: %s\n' "$path" "$(one_line "${output:-$main}")"
     return 1

@@ -9,6 +9,8 @@
 
 # shellcheck source=task-manifest.sh
 source "${BASH_SOURCE[0]%/*}/task-manifest.sh"
+# shellcheck source=task-docker.sh
+source "${BASH_SOURCE[0]%/*}/task-docker.sh"
 
 # Same order as review-locally's open-review-windows.sh.
 WORKTREE_DEFAULT_BRANCH_CANDIDATES=(origin/main origin/master main master)
@@ -119,7 +121,8 @@ worktree_save_detached() {
 # worktree_release <main-dir> <worktree> <id>: removes the worktree for good.
 # Uncommitted changes and untracked and ignored files go with it; commits
 # stay on their branch, or on task/<id> for a detached HEAD ("saved <branch>"
-# is printed). A missing dir only prunes its registration.
+# is printed). Docker compose stacks started from it are stopped first, one
+# line each. A missing dir only prunes its registration.
 worktree_release() {
   manifest_require_args 'worktree_release <main-dir> <worktree> <id>' 3 "$#" || return 1
   local main_dir="$1" worktree="$2" id="$3" branch
@@ -137,6 +140,7 @@ worktree_release() {
     return 1
   fi
   [ -z "$branch" ] || printf 'saved %s\n' "$branch"
+  docker_stop_stacks "$worktree"
   git -C "$main_dir" worktree remove --force "$worktree"
 }
 
