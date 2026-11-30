@@ -7,7 +7,7 @@
 # and prints nothing (returning 0) for an empty expect key.
 # Tests override create_meta_screen to stub the terminal screen.
 
-CREATE_QUICK_KEY='ctrl-s'
+CREATE_QUICK_KEY='ctrl-c'
 CREATE_DIRS_BIN="${CREATE_DIRS_BIN:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/sessionizer-dirs}"
 TASK_FZF="${TASK_FZF:-fzf}"
 CREATE_DEFAULT_STATE='medium|'
