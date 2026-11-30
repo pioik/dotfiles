@@ -2,9 +2,9 @@
 
 One line per item: `<item>: yes|no — <evidence> — <consequence for tasks N>`.
 
-- shift-enter reaches fzf in a tmux popup: pending — asked of the user; needs a real terminal keypress — until answered, Task 12 uses `alt-enter`.
-- ctrl-/ reaches fzf in a popup: pending — asked of the user — until answered, Task 14 uses `alt-f` for the filter.
-- ctrl-z reaches fzf in a popup: pending — asked of the user — until answered, Task 14 uses `alt-z` for park.
+- shift-enter reaches fzf in a tmux popup: no — fzf 0.74.5 rejects the key name (`unsupported key: shift-enter`) — Task 12 keeps `alt-enter` for the quick scratch task.
+- ctrl-/ reaches fzf in a popup: yes — `fzf --expect=ctrl-/,ctrl-z` in `tmux display-popup` printed `ctrl-/` on a live keypress — Task 14 uses `ctrl-/` for the filter.
+- ctrl-z reaches fzf in a popup: yes — the same probe printed `ctrl-z` — Task 14 uses `ctrl-z` for park.
 - `session_title` in hook input: yes, custom titles only — present on UserPromptSubmit after `/rename foo` (`"session_title":"foo"`) and on SessionStart with source `clear`/`resume`; never on Stop or SessionEnd. Claude's automatic title is not passed to hooks (it is only in the transcript as `ai-title`) — Task 3 records custom titles as `claude` and falls back to the prompt; Task 10 needs the detached Haiku title run.
 - SessionStart `source`: yes — observed `startup`, `clear`, `resume`; the docs also list `compact` and `fork` — Task 10 relinks on any source.
 - SessionEnd `reason`: yes — observed `clear` (`/clear`), `prompt_input_exit` (`/exit`, double Ctrl-C), `other` (failed resume); the docs also list `resume`, `logout` — Task 10 calls `task _end` for every reason except `clear` in a tmux pane without `CLAUDE_TASK_ID`: there SessionEnd writes the session's task id to a pane marker (`pane-<n>.task` in the state dir) and skips `_end`, and the following SessionStart(`clear`) in that pane consumes the marker and links the same task (renamed or still ephemeral) to the new session id, falling back to a new ad hoc task when the link fails. A `task new` session (`CLAUDE_TASK_ID` set) still calls `_end`, which keeps its non-ephemeral manifest, and relinks on SessionStart.
