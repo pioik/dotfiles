@@ -33,11 +33,10 @@ readonly KEY_HINTS=("enter:jump" "$KEY_CREATE:new" "$KEY_META:meta" "$KEY_FILTER
   "$KEY_OPEN_SHELL:sh" "$KEY_OPEN_NVIM:nvim" "$KEY_OPEN_REVIEW:review" "$KEY_ADD:add"
   "$KEY_RENAME:rename" "$KEY_PARK:park" "$KEY_DONE:done" "$KEY_SWEEP:sweep")
 
-readonly LABEL_WIDTH=32
-readonly TAGS_WIDTH=14
+readonly LABEL_WIDTH=50
+readonly TAGS_WIDTH=22
 readonly STATE_WIDTH=10
-readonly REPOS_WIDTH=20
-readonly SNIPPET_WIDTH=40
+readonly REPOS_WIDTH=32
 readonly AGE_WIDTH=8
 readonly FILTER_ANY='any'
 readonly EMPTY_FILTER='|'
@@ -52,7 +51,7 @@ readonly FIELD_SEPARATOR=$'\x1f'
 readonly ROW_COLORS_JSON='{"red": "\u001b[31m", "yellow": "\u001b[33m", "blue": "\u001b[34m",
   "grey": "\u001b[90m", "reset": "\u001b[0m"}'
 readonly ROW_WIDTHS_JSON="{\"label\": $LABEL_WIDTH, \"tags\": $TAGS_WIDTH, \"state\": $STATE_WIDTH,
-  \"repos\": $REPOS_WIDTH, \"snippet\": $SNIPPET_WIDTH, \"age\": $AGE_WIDTH}"
+  \"repos\": $REPOS_WIDTH, \"age\": $AGE_WIDTH}"
 
 # All `task ls --json` rows in (slurped), one record per row out, in picker
 # order: id, pane, prio, tags, state, display. The order is dormant last, then
@@ -78,11 +77,11 @@ def row_label: (.title | flat) as $title | (.ticket | flat) as $ticket
 def display: [(.state | state_color) + "●" + $colors.reset, (.prio[0:1] | ascii_upcase),
     (row_label | flat | clip_pad($widths.label)), (.tags | join(",") | flat | clip_pad($widths.tags)),
     (.state | flat | clip_pad($widths.state)), (.repos | join("·") | flat | clip_pad($widths.repos)),
-    (.snippet | flat | clip_pad($widths.snippet)), (.updated_at | age | left_pad($widths.age))]
+    (.updated_at | age | left_pad($widths.age))]
   | join(" ");
 map({id: (.id // ""), pane: (.pane // ""), prio: (.prio // ""), tags: (.tags // []),
      state: (.state // "idle"), title: (.title // ""), ticket: (.ticket // ""), repos: (.repos // []),
-     snippet: (.snippet // ""), updated_at: (.updated_at // 0), dormant: (.dormant == true)})
+     updated_at: (.updated_at // 0), dormant: (.dormant == true)})
 | sort_by([(if .dormant then 1 else 0 end), (if .dormant then 0 else (.state | state_rank) end),
     (.prio | prio_rank), -.updated_at])
 | .[] | [.id, .pane, .prio, (.tags | join(",")), .state, display] | map(flat) | join("\u001f")'
