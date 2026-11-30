@@ -124,6 +124,7 @@ case "$1" in
   done) [ -z "${STUB_DONE_OUTPUT:-}" ] || printf '%s\n' "$STUB_DONE_OUTPUT"; exit "${STUB_DONE_STATUS:-0}" ;;
   sweep) printf '%s\n' "${STUB_SWEEP_OUTPUT:-}" ;;
   resume) exit "${STUB_RESUME_STATUS:-0}" ;;
+  _id-for-pane) printf '%s\n' "${STUB_PANE_TASK:-}" ;;
   meta) [ -z "${STUB_META_ERROR:-}" ] || printf '%s\n' "$STUB_META_ERROR" >&2; exit "${STUB_META_STATUS:-0}" ;;
 esac
 STUB
@@ -380,6 +381,22 @@ test_open_row_falls_back_to_pane_for_unregistered() {
   assert_equal '' "$(cat "$TASK_LOG")" 'no task open for an unregistered row'
 }
 
+test_open_pane_opens_the_pane_task() {
+  reset_state
+  STUB_PANE_TASK=t1 "$PICKER" --open-pane review "$LIVE_PANE"
+  assert_equal "_id-for-pane $LIVE_PANE
+open --review t1" "$(cat "$TASK_LOG")" 'the pane task opens via task open'
+}
+
+test_open_pane_falls_back_to_the_pane_cwd() {
+  reset_state
+  local cwd="$TEST_ROOT/api-server"; mkdir -p "$cwd"
+  write_session s1 '{}' "$cwd"
+  STUB_WINDOWS='@5 api-server:sh' STUB_PANE_PATH="$TEST_ROOT" "$PICKER" --open-pane shell "$LIVE_PANE"
+  assert_contains 'select-window -t @5' "$(cat "$TMUX_LOG")" 'a pane without a task opens at its cwd'
+  assert_not_contains 'open --' "$(cat "$TASK_LOG")" 'no task open for a pane without a task'
+}
+
 test_open_reuses_existing_window() {
   reset_state
   local cwd="$TEST_ROOT/api-server"; mkdir -p "$cwd"
@@ -515,6 +532,8 @@ run_suite() {
   test_task_keys_ignore_unregistered_rows
   test_open_row_uses_task_open_for_tasks
   test_open_row_falls_back_to_pane_for_unregistered
+  test_open_pane_opens_the_pane_task
+  test_open_pane_falls_back_to_the_pane_cwd
   test_add_runs_task_add_for_the_row
   test_rename_prefills_title
   test_rows_use_the_full_width
